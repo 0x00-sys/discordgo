@@ -2027,6 +2027,8 @@ func mergeMessageUpdate(cached, update *Message, fields map[string]json.RawMessa
 			merged.Call = update.Call
 		case "shared_client_theme":
 			merged.SharedClientTheme = update.SharedClientTheme
+		case "actor":
+			merged.Actor = update.Actor
 		}
 	}
 

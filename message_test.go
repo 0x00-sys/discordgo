@@ -1368,3 +1368,28 @@ func TestMessageEmbedMediaFieldsMarshalOmitEmpty(t *testing.T) {
 		}
 	}
 }
+
+func TestMessageActorJSON(t *testing.T) {
+	var message Message
+	if err := json.Unmarshal([]byte(`{
+		"id":"1","channel_id":"2","type":7,
+		"author":{"id":"3","username":"new-bot","bot":true},
+		"actor":{"id":"4","username":"installer"}
+	}`), &message); err != nil {
+		t.Fatalf("json.Unmarshal returned error: %v", err)
+	}
+	if message.Type != MessageTypeGuildMemberJoin || message.Author == nil || message.Author.ID != "3" {
+		t.Fatalf("message = %#v, want a join message authored by the bot", message)
+	}
+	if message.Actor == nil || message.Actor.ID != "4" || message.Actor.Username != "installer" {
+		t.Fatalf("Actor = %#v, want the user who added the bot", message.Actor)
+	}
+
+	out, err := json.Marshal(&Message{ID: "1"})
+	if err != nil {
+		t.Fatalf("json.Marshal returned error: %v", err)
+	}
+	if strings.Contains(string(out), `"actor"`) {
+		t.Fatalf("message JSON = %s, want no actor key when unset", out)
+	}
+}

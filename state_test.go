@@ -10291,6 +10291,7 @@ func TestMessageUpdateMergeAppliesEveryExplicitField(t *testing.T) {
 		Resolved: &ComponentInteractionDataResolved{Users: map[string]*User{"user": {ID: "user"}}},
 		Poll:     &Poll{AllowMultiselect: true}, Call: &MessageCall{Participants: []string{"user"}},
 		SharedClientTheme: &MessageSharedClientTheme{Colors: []string{"ffffff"}, GradientAngle: 1, BaseMix: 1},
+		Actor:             &User{ID: "actor"},
 	}
 	state := newMessageUpdateState(t, message)
 	update := unmarshalMessageUpdate(t, `{
@@ -10302,7 +10303,7 @@ func TestMessageUpdateMergeAppliesEveryExplicitField(t *testing.T) {
 		"activity":null,"application":null,"application_id":"","message_reference":null,"referenced_message":null,
 		"message_snapshots":[],"interaction":null,"interaction_metadata":null,"flags":0,"thread":null,
 		"sticker_items":[],"stickers":[],"position":null,"role_subscription_data":null,"resolved":null,
-		"poll":null,"call":null,"shared_client_theme":null
+		"poll":null,"call":null,"shared_client_theme":null,"actor":null
 	}`)
 
 	if err := state.OnInterface(&Session{StateEnabled: true}, update); err != nil {
