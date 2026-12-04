@@ -266,6 +266,11 @@ type Message struct {
 
 	// The custom client-side theme shared via the message.
 	SharedClientTheme *MessageSharedClientTheme `json:"shared_client_theme"`
+
+	// The user who triggered the message, if not the Author.
+	// For example, the user who added the bot for a bot's
+	// MessageTypeGuildMemberJoin message.
+	Actor *User `json:"actor,omitempty"`
 }
 
 // UnmarshalJSON is a helper function to unmarshal the Message.
