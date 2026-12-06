@@ -784,6 +784,9 @@ func (s *Session) listen(wsConn *websocket.Conn, listening <-chan interface{}) {
 
 				if !shouldReconnectOnGatewayClose(readErr) {
 					s.log(LogInformational, "not reconnecting after terminal gateway close, %s", readErr)
+					if !reconnectCanceled(cancel) {
+						s.emitTerminalDisconnect(readErr)
+					}
 					return
 				}
 
@@ -853,6 +856,17 @@ func (b *gatewayReadBuffer) release() {
 
 func shouldReconnectOnGatewayClose(err error) bool {
 	return !websocket.IsCloseError(err, 4004, 4010, 4011, 4012, 4013, 4014)
+}
+
+// emitTerminalDisconnect tells handlers that the session stopped
+// reconnecting, so callers need not infer it from a missing reconnect.
+func (s *Session) emitTerminalDisconnect(err error) {
+	event := &TerminalDisconnect{Err: err}
+	var closeErr *websocket.CloseError
+	if errors.As(err, &closeErr) {
+		event.CloseCode = closeErr.Code
+	}
+	s.handleEvent(terminalDisconnectEventType, event)
 }
 
 func shouldStartNewGatewaySessionOnClose(err error) bool {
@@ -2426,6 +2440,9 @@ func (s *Session) reconnect(cancel <-chan struct{}) {
 
 			if !shouldReconnectOnGatewayClose(err) {
 				s.log(LogInformational, "not reconnecting after terminal gateway close, %s", err)
+				if !reconnectCanceled(cancel) {
+					s.emitTerminalDisconnect(err)
+				}
 				return
 			}
 

@@ -17,6 +17,21 @@ type Connect struct{}
 // This is a synthetic event and is not dispatched by Discord.
 type Disconnect struct{}
 
+// TerminalDisconnect is the data for a TerminalDisconnect event. It is
+// dispatched when the gateway closes the session with a code it cannot
+// recover from (4004, 4010-4014). After it, the session does not reconnect
+// by itself; call Open to start a new one. A close like this during Open is
+// returned by Open instead. It is dispatched even when ShouldReconnectOnError
+// is false, and other close codes never dispatch it. Unless SyncEvents is
+// set, its handlers may run before those of the Disconnect for the same close.
+// This is a synthetic event and is not dispatched by Discord.
+type TerminalDisconnect struct {
+	// CloseCode is the gateway close code that ended the session.
+	CloseCode int
+	// Err is the error that ended the session.
+	Err error
+}
+
 // RateLimit is the data for a RateLimit event.
 // This is a synthetic event and is not dispatched by Discord.
 type RateLimit struct {

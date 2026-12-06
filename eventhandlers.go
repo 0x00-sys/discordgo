@@ -77,6 +77,7 @@ const (
 	subscriptionCreateEventType                  = "SUBSCRIPTION_CREATE"
 	subscriptionDeleteEventType                  = "SUBSCRIPTION_DELETE"
 	subscriptionUpdateEventType                  = "SUBSCRIPTION_UPDATE"
+	terminalDisconnectEventType                  = "__TERMINAL_DISCONNECT__"
 	threadCreateEventType                        = "THREAD_CREATE"
 	threadDeleteEventType                        = "THREAD_DELETE"
 	threadListSyncEventType                      = "THREAD_LIST_SYNC"
@@ -1473,6 +1474,21 @@ func (eh subscriptionUpdateEventHandler) Handle(s *Session, i interface{}) {
 	}
 }
 
+// terminalDisconnectEventHandler is an event handler for TerminalDisconnect events.
+type terminalDisconnectEventHandler func(*Session, *TerminalDisconnect)
+
+// Type returns the event type for TerminalDisconnect events.
+func (eh terminalDisconnectEventHandler) Type() string {
+	return terminalDisconnectEventType
+}
+
+// Handle is the handler for TerminalDisconnect events.
+func (eh terminalDisconnectEventHandler) Handle(s *Session, i interface{}) {
+	if t, ok := i.(*TerminalDisconnect); ok {
+		eh(s, t)
+	}
+}
+
 // threadCreateEventHandler is an event handler for ThreadCreate events.
 type threadCreateEventHandler func(*Session, *ThreadCreate)
 
@@ -1897,6 +1913,8 @@ func handlerForInterface(handler interface{}) EventHandler {
 		return subscriptionDeleteEventHandler(v)
 	case func(*Session, *SubscriptionUpdate):
 		return subscriptionUpdateEventHandler(v)
+	case func(*Session, *TerminalDisconnect):
+		return terminalDisconnectEventHandler(v)
 	case func(*Session, *ThreadCreate):
 		return threadCreateEventHandler(v)
 	case func(*Session, *ThreadDelete):
