@@ -1306,6 +1306,9 @@ func TestReconnectStopsAfterTerminalCloseDuringOpen(t *testing.T) {
 		t.Fatalf("error creating session: %v", err)
 	}
 
+	events := make(chan *TerminalDisconnect, 1)
+	session.AddHandler(func(_ *Session, event *TerminalDisconnect) { events <- event })
+
 	done := make(chan struct{})
 	go func() {
 		session.reconnect(session.reconnectCancelSignal())
@@ -1316,6 +1319,15 @@ func TestReconnectStopsAfterTerminalCloseDuringOpen(t *testing.T) {
 	case <-done:
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("reconnect did not stop after terminal gateway close")
+	}
+
+	select {
+	case event := <-events:
+		if event.CloseCode != 4014 {
+			t.Fatalf("TerminalDisconnect close code = %d, want 4014", event.CloseCode)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no TerminalDisconnect after reconnect stopped")
 	}
 
 	if got := atomic.LoadInt32(&attempts); got != 1 {
@@ -6535,4 +6547,91 @@ func TestGatewayVoiceReconnectPreservesNewTransport(t *testing.T) {
 		default:
 		}
 	})
+}
+
+func newGatewayCloseAfterReadyTestServer(t *testing.T, closeCode int) *httptest.Server {
+	t.Helper()
+
+	upgrader := websocket.Upgrader{}
+	var served atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if served.Swap(true) {
+			// Reconnects park here so only the first connection closes.
+			_, _, _ = conn.ReadMessage()
+			return
+		}
+
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"op":10,"d":{"heartbeat_interval":41250}}`)); err != nil {
+			return
+		}
+		if _, _, err := conn.ReadMessage(); err != nil {
+			return
+		}
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"op":0,"s":1,"t":"READY","d":{"session_id":"terminal","user":{"id":"1"},"guilds":[]}}`)); err != nil {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(closeCode, ""), time.Now().Add(time.Second))
+		_, _, _ = conn.ReadMessage()
+	}))
+
+	t.Cleanup(server.Close)
+	return server
+}
+
+func TestTerminalDisconnectReportsCloseCodeAfterReady(t *testing.T) {
+	server := newGatewayCloseAfterReadyTestServer(t, 4011)
+	session, err := newGatewayOpenTestSession(server, "Bot test")
+	if err != nil {
+		t.Fatalf("error creating session: %v", err)
+	}
+	events := make(chan *TerminalDisconnect, 1)
+	session.AddHandler(func(_ *Session, event *TerminalDisconnect) { events <- event })
+
+	if err := openWithTimeout(t, session); err != nil {
+		t.Fatalf("Open returned error: %v", err)
+	}
+	defer session.Close()
+
+	select {
+	case event := <-events:
+		if event.CloseCode != 4011 || event.Err == nil {
+			t.Fatalf("TerminalDisconnect = {CloseCode: %d, Err: %v}, want 4011 with its error", event.CloseCode, event.Err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no TerminalDisconnect after a 4011 close")
+	}
+}
+
+func TestReconnectableCloseDoesNotReportTerminalDisconnect(t *testing.T) {
+	server := newGatewayCloseAfterReadyTestServer(t, 4000)
+	session, err := newGatewayOpenTestSession(server, "Bot test")
+	if err != nil {
+		t.Fatalf("error creating session: %v", err)
+	}
+	disconnects := make(chan struct{}, 4)
+	session.AddHandler(func(*Session, *Disconnect) { disconnects <- struct{}{} })
+	terminal := make(chan struct{}, 1)
+	session.AddHandler(func(*Session, *TerminalDisconnect) { terminal <- struct{}{} })
+
+	if err := openWithTimeout(t, session); err != nil {
+		t.Fatalf("Open returned error: %v", err)
+	}
+	defer session.Close()
+
+	select {
+	case <-disconnects:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no Disconnect after a 4000 close")
+	}
+	select {
+	case <-terminal:
+		t.Fatal("TerminalDisconnect after a reconnectable 4000 close")
+	case <-time.After(300 * time.Millisecond):
+	}
 }
