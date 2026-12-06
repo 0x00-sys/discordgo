@@ -21,8 +21,8 @@ type Disconnect struct{}
 // dispatched when the gateway closes the session with a code it cannot
 // recover from (4004, 4010-4014). After it, the session does not reconnect
 // by itself; call Open to start a new one. A close like this during Open is
-// returned by Open instead. Other closes, including every close when
-// ShouldReconnectOnError is false, do not dispatch it. Unless SyncEvents is
+// returned by Open instead. It is dispatched even when ShouldReconnectOnError
+// is false, and other close codes never dispatch it. Unless SyncEvents is
 // set, its handlers may run before those of the Disconnect for the same close.
 // This is a synthetic event and is not dispatched by Discord.
 type TerminalDisconnect struct {

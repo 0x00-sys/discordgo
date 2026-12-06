@@ -6635,3 +6635,28 @@ func TestReconnectableCloseDoesNotReportTerminalDisconnect(t *testing.T) {
 	case <-time.After(300 * time.Millisecond):
 	}
 }
+
+func TestTerminalDisconnectReportedWithoutReconnectOnError(t *testing.T) {
+	server := newGatewayCloseAfterReadyTestServer(t, 4004)
+	session, err := newGatewayOpenTestSession(server, "Bot test")
+	if err != nil {
+		t.Fatalf("error creating session: %v", err)
+	}
+	session.ShouldReconnectOnError = false
+	events := make(chan *TerminalDisconnect, 1)
+	session.AddHandler(func(_ *Session, event *TerminalDisconnect) { events <- event })
+
+	if err := openWithTimeout(t, session); err != nil {
+		t.Fatalf("Open returned error: %v", err)
+	}
+	defer session.Close()
+
+	select {
+	case event := <-events:
+		if event.CloseCode != 4004 {
+			t.Fatalf("TerminalDisconnect close code = %d, want 4004", event.CloseCode)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no TerminalDisconnect after a 4004 close with ShouldReconnectOnError false")
+	}
+}
