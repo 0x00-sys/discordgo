@@ -6559,7 +6559,7 @@ func newGatewayCloseAfterReadyTestServer(t *testing.T, closeCode int) *httptest.
 		if err != nil {
 			return
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		if served.Swap(true) {
 			// Reconnects park here so only the first connection closes.
 			_, _, _ = conn.ReadMessage()
@@ -6596,7 +6596,7 @@ func TestTerminalDisconnectReportsCloseCodeAfterReady(t *testing.T) {
 	if err := openWithTimeout(t, session); err != nil {
 		t.Fatalf("Open returned error: %v", err)
 	}
-	defer session.Close()
+	defer func() { _ = session.Close() }()
 
 	select {
 	case event := <-events:
@@ -6622,7 +6622,7 @@ func TestReconnectableCloseDoesNotReportTerminalDisconnect(t *testing.T) {
 	if err := openWithTimeout(t, session); err != nil {
 		t.Fatalf("Open returned error: %v", err)
 	}
-	defer session.Close()
+	defer func() { _ = session.Close() }()
 
 	select {
 	case <-disconnects:
@@ -6649,7 +6649,7 @@ func TestTerminalDisconnectReportedWithoutReconnectOnError(t *testing.T) {
 	if err := openWithTimeout(t, session); err != nil {
 		t.Fatalf("Open returned error: %v", err)
 	}
-	defer session.Close()
+	defer func() { _ = session.Close() }()
 
 	select {
 	case event := <-events:
