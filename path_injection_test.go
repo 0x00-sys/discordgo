@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1129,37 +1130,39 @@ func TestSessionRESTPathInjection(t *testing.T) {
 			t.Fatalf("method %s benign call sent 0 HTTP requests (fix buildBenignValue for this method)", m.Name)
 		}
 
-		// Determine for each string mutator which benign request & segment/query it populates.
-		type mutBinding struct {
-			mut          stringMutator
-			reqIdx       int
+		// Determine for each string mutator EVERY benign request & segment/query it populates.
+		type reqBinding struct {
 			inPath       bool
 			inQuery      bool
 			targetSegIdx int
 		}
+		type mutBinding struct {
+			mut       stringMutator
+			perReq    map[int]reqBinding
+			hasInPath bool
+			hasQuery  bool
+		}
 		var bindings []mutBinding
 		for _, mut := range muts {
-			b := mutBinding{mut: mut, reqIdx: 0, targetSegIdx: -1}
+			b := mutBinding{mut: mut, perReq: make(map[int]reqBinding)}
 			for ri, br := range baseReqs {
 				rawPath, rawQuery, _ := strings.Cut(br.RequestURI, "?")
 				segs := strings.Split(rawPath, "/")
-				found := false
+				rb := reqBinding{targetSegIdx: -1}
 				for si, seg := range segs {
 					if strings.Contains(seg, mut.sentinel) {
-						b.reqIdx = ri
-						b.inPath = true
-						b.targetSegIdx = si
-						found = true
+						rb.inPath = true
+						rb.targetSegIdx = si
+						b.hasInPath = true
 						break
 					}
 				}
-				if found {
-					break
-				}
 				if strings.Contains(rawQuery, mut.sentinel) {
-					b.reqIdx = ri
-					b.inQuery = true
-					break
+					rb.inQuery = true
+					b.hasQuery = true
+				}
+				if rb.inPath || rb.inQuery {
+					b.perReq[ri] = rb
 				}
 			}
 			bindings = append(bindings, b)
@@ -1167,7 +1170,7 @@ func TestSessionRESTPathInjection(t *testing.T) {
 
 		hasURLParam := false
 		for _, b := range bindings {
-			if b.inPath || b.inQuery {
+			if b.hasInPath || b.hasQuery {
 				hasURLParam = true
 				break
 			}
@@ -1177,7 +1180,7 @@ func TestSessionRESTPathInjection(t *testing.T) {
 		}
 
 		for _, b := range bindings {
-			if !b.inPath && !b.inQuery {
+			if !b.hasInPath && !b.hasQuery {
 				continue
 			}
 			for _, payload := range pathInjectionPayloads {
@@ -1186,8 +1189,8 @@ func TestSessionRESTPathInjection(t *testing.T) {
 				if payload.name == "empty" && !b.mut.isStruct && optionalRouteSelectorParams[m.Name][b.mut.argIdx] {
 					continue
 				}
-				// Skip empty string on query parameters (empty query value is legitimately omitted).
-				if payload.name == "empty" && b.inQuery {
+				// Skip empty string on query-only parameters (empty query value is legitimately omitted).
+				if payload.name == "empty" && !b.hasInPath && b.hasQuery {
 					continue
 				}
 
@@ -1235,14 +1238,20 @@ func TestSessionRESTPathInjection(t *testing.T) {
 					continue
 				}
 
-				if b.reqIdx >= len(reqs) {
-					// Earlier request in a multi-step method errored out before reaching b.reqIdx: safe.
-					continue
-				}
-				if reason := checkWireRequestAgainstBenign(baseReqs[b.reqIdx], reqs[b.reqIdx], b.targetSegIdx, b.inPath, b.inQuery); reason != "" {
+				if len(reqs) > len(baseReqs) {
 					unintendedRoutes++
 					exploitableMethods[m.Name] = append(exploitableMethods[m.Name],
-						fmt.Sprintf("%s[%s]: %s", b.mut.label, payload.name, reason))
+						fmt.Sprintf("%s[%s]: sent %d requests, benign sent %d", b.mut.label, payload.name, len(reqs), len(baseReqs)))
+					continue
+				}
+				for ri, req := range reqs {
+					rb := b.perReq[ri]
+					if reason := checkWireRequestAgainstBenign(baseReqs[ri], req, rb.targetSegIdx, rb.inPath, rb.inQuery); reason != "" {
+						unintendedRoutes++
+						exploitableMethods[m.Name] = append(exploitableMethods[m.Name],
+							fmt.Sprintf("%s[%s] req#%d: %s", b.mut.label, payload.name, ri, reason))
+						break
+					}
 				}
 			}
 		}
@@ -1310,6 +1319,16 @@ func TestPathSegmentValidInputsPreserved(t *testing.T) {
 	if _, err := s.InteractionResponse(&Interaction{AppID: "111", Token: "tok-abc_123.xyz"}); err != nil {
 		t.Fatalf("InteractionResponse error = %v", err)
 	}
+	mu.Lock()
+	specialURIs := append([]string(nil), gotURIs...)
+	mu.Unlock()
+	wantSpecial := []string{
+		"GET /api/v" + APIVersion + "/users/@me",
+		"GET /api/v" + APIVersion + "/webhooks/111/tok-abc_123.xyz/messages/@original",
+	}
+	if len(specialURIs) != len(wantSpecial) || specialURIs[0] != wantSpecial[0] || specialURIs[1] != wantSpecial[1] {
+		t.Fatalf("@me/@original wire RequestURIs = %v, want %v", specialURIs, wantSpecial)
+	}
 
 	// Custom name:id emoji, raw unicode emoji, keycap #️⃣, and already pre-encoded emoji (no double-encoding!).
 	emojiCases := []struct {
@@ -1346,26 +1365,50 @@ func TestPathSegmentValidInputsPreserved(t *testing.T) {
 }
 
 func TestPathSegmentWirePreservesPercent2F(t *testing.T) {
-	var gotRequestURI string
+	var (
+		mu            sync.Mutex
+		gotRequestURI string
+	)
 	s, _ := newLoopbackSession(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
 		gotRequestURI = r.RequestURI
+		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{}`))
 	})
 
-	if _, err := s.ApplicationIdentityProfile("111", "222", "player/one ?#%+"); err != nil {
-		t.Fatalf("ApplicationIdentityProfile error = %v", err)
+	cases := []struct {
+		externalID string
+		wantURI    string
+	}{
+		{
+			externalID: "player/one ?#%+",
+			wantURI:    "/api/v" + APIVersion + "/applications/111/users/222/identities/player%2Fone%20%3F%23%25+/profile",
+		},
+		{
+			// Literal '%' without '/' leaves url.URL.RawPath empty after url.Parse;
+			// validation must inspect u.EscapedPath() so valid literal '%' is accepted.
+			externalID: "player%one",
+			wantURI:    "/api/v" + APIVersion + "/applications/111/users/222/identities/player%25one/profile",
+		},
 	}
-	want := "/api/v" + APIVersion + "/applications/111/users/222/identities/player%2Fone%20%3F%23%25+/profile"
-	if gotRequestURI != want {
-		t.Fatalf("wire r.RequestURI = %q, want %q", gotRequestURI, want)
+	for _, tc := range cases {
+		if _, err := s.ApplicationIdentityProfile("111", "222", tc.externalID); err != nil {
+			t.Fatalf("ApplicationIdentityProfile(%q) error = %v", tc.externalID, err)
+		}
+		mu.Lock()
+		got := gotRequestURI
+		mu.Unlock()
+		if got != tc.wantURI {
+			t.Fatalf("ApplicationIdentityProfile(%q) wire r.RequestURI = %q, want %q", tc.externalID, got, tc.wantURI)
+		}
 	}
 }
 
 func TestEndToEndConfusedDeputyBlocked(t *testing.T) {
-	requests := 0
+	var requests atomic.Int32
 	s, _ := newLoopbackSession(t, func(w http.ResponseWriter, _ *http.Request) {
-		requests++
+		requests.Add(1)
 		w.WriteHeader(http.StatusOK)
 	})
 
@@ -1399,22 +1442,30 @@ func TestEndToEndConfusedDeputyBlocked(t *testing.T) {
 			}
 		})
 	}
-	if requests != 0 {
-		t.Fatalf("blocked hostile calls sent %d HTTP requests, want 0", requests)
+	if got := requests.Load(); got != 0 {
+		t.Fatalf("blocked hostile calls sent %d HTTP requests, want 0", got)
 	}
 }
 
 func TestQueryParamEncodingSafety(t *testing.T) {
-	var gotRequestURI string
+	var (
+		mu            sync.Mutex
+		gotRequestURI string
+	)
 	s, _ := newLoopbackSession(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
 		gotRequestURI = r.RequestURI
+		mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 	})
 
 	if err := s.GuildMemberDeleteWithReason("111", "222", "bad&admin=true#frag"); err != nil {
 		t.Fatalf("GuildMemberDeleteWithReason error = %v", err)
 	}
-	_, rawQuery, _ := strings.Cut(gotRequestURI, "?")
+	mu.Lock()
+	uri := gotRequestURI
+	mu.Unlock()
+	_, rawQuery, _ := strings.Cut(uri, "?")
 	vals, err := url.ParseQuery(rawQuery)
 	if err != nil {
 		t.Fatalf("ParseQuery(%q): %v", rawQuery, err)
@@ -1422,8 +1473,8 @@ func TestQueryParamEncodingSafety(t *testing.T) {
 	if len(vals) != 1 || vals.Get("reason") != "bad&admin=true#frag" {
 		t.Fatalf("query params = %v, want only reason=bad&admin=true#frag", vals)
 	}
-	if strings.Contains(gotRequestURI, "#") {
-		t.Fatalf("RequestURI leaked raw fragment: %q", gotRequestURI)
+	if strings.Contains(uri, "#") {
+		t.Fatalf("RequestURI leaked raw fragment: %q", uri)
 	}
 
 	u := &User{ID: "111", Avatar: "abc", Banner: "def"}
@@ -1453,6 +1504,16 @@ func TestRedactedURLWithEncodedSlashToken(t *testing.T) {
 	}
 	if !strings.Contains(red, "/webhooks/111/"+redactedURLValue+"/messages/222") {
 		t.Fatalf("redactedURL(%q) = %q, unexpected path", raw, red)
+	}
+
+	// Percent-encoded marker segment (%77ebhooks) must still redact the token.
+	encMarker := "https://discord.com/api/v10/%77ebhooks/111/secret-token/messages/222"
+	redEnc := redactedURL(encMarker)
+	if strings.Contains(redEnc, "secret-token") {
+		t.Fatalf("redactedURL(%q) = %q, leaked token after percent-encoded marker", encMarker, redEnc)
+	}
+	if !strings.Contains(redEnc, "/111/"+redactedURLValue+"/messages/222") {
+		t.Fatalf("redactedURL(%q) = %q, missing redacted token", encMarker, redEnc)
 	}
 }
 

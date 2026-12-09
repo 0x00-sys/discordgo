@@ -711,10 +711,7 @@ func validateRequestURL(method, rawURL string, u *url.URL) error {
 		return invalidPathURLError(method, rawURL, "fragment not allowed")
 	}
 
-	rawPath := u.RawPath
-	if rawPath == "" {
-		rawPath = u.Path
-	}
+	rawPath := u.EscapedPath()
 	if rawPath == "" || rawPath == "/" {
 		return nil
 	}
@@ -874,7 +871,13 @@ func redactedURL(rawurl string) string {
 	parts := strings.Split(escaped, "/")
 	changed := false
 	for i, part := range parts {
-		if (part == "webhooks" || part == "interactions") && i+2 < len(parts) && parts[i+2] != "" {
+		name := part
+		if strings.IndexByte(part, '%') >= 0 {
+			if decoded, uerr := url.PathUnescape(part); uerr == nil {
+				name = decoded
+			}
+		}
+		if (name == "webhooks" || name == "interactions") && i+2 < len(parts) && parts[i+2] != "" {
 			parts[i+2] = redactedURLValue
 			changed = true
 		}
