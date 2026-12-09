@@ -21,7 +21,6 @@ import (
 	_ "image/jpeg" // For JPEG decoding
 	_ "image/png"  // For PNG decoding
 	"io"
-	"io/ioutil"
 	"log"
 	"mime"
 	"net/http"
@@ -182,6 +181,7 @@ type RequestConfig struct {
 	Request                *http.Request
 	ShouldRetryOnRateLimit bool
 	MaxRestRetries         int
+	MaxResponseBytes       int64
 	Client                 *http.Client
 }
 
@@ -190,6 +190,7 @@ func newRequestConfig(s *Session, req *http.Request) *RequestConfig {
 	return &RequestConfig{
 		ShouldRetryOnRateLimit: s.ShouldRetryOnRateLimit,
 		MaxRestRetries:         s.MaxRestRetries,
+		MaxResponseBytes:       s.maxRESTResponseBytes(),
 		Client:                 s.Client,
 		Request:                req,
 	}
@@ -219,6 +220,15 @@ func WithRetryOnRatelimit(retry bool) RequestOption {
 func WithRestRetries(max int) RequestOption {
 	return func(cfg *RequestConfig) {
 		cfg.MaxRestRetries = max
+	}
+}
+
+// WithMaxResponseBytes overrides the maximum response body size in bytes for
+// this request. Zero uses DefaultMaxRESTResponseBytes; a negative value
+// disables the limit.
+func WithMaxResponseBytes(limit int64) RequestOption {
+	return func(cfg *RequestConfig) {
+		cfg.MaxResponseBytes = limit
 	}
 }
 
@@ -487,7 +497,7 @@ func (s *Session) requestWithLockedBucketAttempt(method, urlStr, contentType str
 		return
 	}
 
-	response, err = ioutil.ReadAll(resp.Body)
+	response, err = readRESTResponseBody(resp, resolveByteLimit(cfg.MaxResponseBytes, DefaultMaxRESTResponseBytes))
 	if err != nil {
 		return
 	}
