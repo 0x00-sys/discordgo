@@ -43,6 +43,9 @@ var (
 	ErrGuildNoIcon             = errors.New("guild does not have an icon set")
 	ErrGuildNoSplash           = errors.New("guild does not have a splash set")
 	ErrUnauthorized            = errors.New("HTTP request was unauthorized. This could be because the provided token was not a bot token. Please add \"Bot \" to the start of your token. https://discord.com/developers/docs/reference#authentication-example-bot-token-authorization-header")
+	// ErrInvalidPathSegment is returned when a REST request URL contains an empty,
+	// traversal, control-character, oversized, or otherwise unsafe path segment.
+	ErrInvalidPathSegment = errors.New("invalid REST path segment")
 )
 
 var (
@@ -382,6 +385,9 @@ func (s *Session) requestConfig(method, urlStr, contentType string, b []byte, op
 	if err != nil {
 		return nil, redactedRequestError(err)
 	}
+	if err := validateRequestURL(method, urlStr, req.URL); err != nil {
+		return nil, err
+	}
 
 	// Not used on initial login..
 	// TODO: Verify if a login, otherwise complain about no-token
@@ -682,19 +688,207 @@ func redactedHeaderValues(key string, values []string) []string {
 	return values
 }
 
+// maxPathSegmentBytes bounds any single REST URL path segment to reject
+// oversized caller-supplied inputs before issuing an HTTP request.
+const maxPathSegmentBytes = 2048
+
+func invalidPathURLError(method, rawURL, reason string) error {
+	return &url.Error{
+		Op:  method,
+		URL: redactedURL(rawURL),
+		Err: fmt.Errorf("%w: %s", ErrInvalidPathSegment, reason),
+	}
+}
+
+// validateRequestURL checks every path segment of a REST request URL before
+// any HTTP traffic is sent. Valid ASCII segments take a zero-allocation fast
+// path; segments with percent-escapes or non-ASCII bytes are checked against
+// dot-segment traversal, control characters, unicode path homoglyphs, and
+// route-context rules (allowing reaction emoji under /reactions/ and external
+// provider identifiers under /identities/ and /application-identities/).
+func validateRequestURL(method, rawURL string, u *url.URL) error {
+	if u.Fragment != "" || strings.IndexByte(rawURL, '#') >= 0 {
+		return invalidPathURLError(method, rawURL, "fragment not allowed")
+	}
+
+	rawPath := u.RawPath
+	if rawPath == "" {
+		rawPath = u.Path
+	}
+	if rawPath == "" || rawPath == "/" {
+		return nil
+	}
+
+	rest := rawPath
+	if rest[0] == '/' {
+		rest = rest[1:]
+	}
+
+	var prevSeg, prevPrevSeg string
+	var afterAppIdentities int
+	var appIdentitiesUnderUsers bool
+
+	for {
+		var seg string
+		slash := strings.IndexByte(rest, '/')
+		if slash < 0 {
+			seg = rest
+		} else {
+			seg = rest[:slash]
+		}
+
+		isReactionEmoji := prevSeg == "reactions"
+		isExternalIdentity := prevSeg == "identities" ||
+			(!appIdentitiesUnderUsers && (afterAppIdentities == 1 || afterAppIdentities == 2)) ||
+			(appIdentitiesUnderUsers && (afterAppIdentities == 2 || afterAppIdentities == 3))
+
+		if err := validatePathSegment(seg, isReactionEmoji, isExternalIdentity); err != nil {
+			return invalidPathURLError(method, rawURL, err.Error())
+		}
+
+		if seg == "application-identities" {
+			afterAppIdentities = 1
+			appIdentitiesUnderUsers = prevPrevSeg == "users"
+		} else if afterAppIdentities > 0 {
+			afterAppIdentities++
+		}
+		prevPrevSeg = prevSeg
+		prevSeg = seg
+
+		if slash < 0 {
+			break
+		}
+		rest = rest[slash+1:]
+	}
+	return nil
+}
+
+func validatePathSegment(seg string, isReactionEmoji, isExternalIdentity bool) error {
+	if seg == "" {
+		return errors.New("empty path segment")
+	}
+	if len(seg) > maxPathSegmentBytes {
+		return errors.New("path segment exceeds maximum length")
+	}
+	if seg == "." || seg == ".." || seg == ".png" || seg == ".gif" || seg == ".json" || seg == ".webp" {
+		return errors.New("disallowed dot segment")
+	}
+
+	// Fast path: pure safe ASCII with no percent-escapes or special delimiters.
+	fastSafe := true
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == ':' || c == '@' {
+			continue
+		}
+		fastSafe = false
+		break
+	}
+	if fastSafe {
+		return nil
+	}
+
+	unesc, err := url.PathUnescape(seg)
+	if err != nil {
+		return errors.New("malformed percent-encoding")
+	}
+	if unesc == "" || unesc == "." || unesc == ".." || !utf8.ValidString(unesc) {
+		return errors.New("disallowed decoded segment")
+	}
+	if !isExternalIdentity && !isReactionEmoji && (unesc == ".png" || unesc == ".gif" || unesc == ".json" || unesc == ".webp" || strings.HasPrefix(unesc, "..")) {
+		return errors.New("disallowed dot segment")
+	}
+	for _, r := range unesc {
+		if r < 0x20 || r == 0x7f || r == '\\' || isUnicodePathDotOrSlash(r) {
+			return errors.New("disallowed control or path character")
+		}
+	}
+
+	if isExternalIdentity {
+		if containsDotSubsegment(unesc) || containsEncodedTraversal(unesc) {
+			return errors.New("traversal sequence in external identity")
+		}
+		return nil
+	}
+
+	if isReactionEmoji {
+		for i := 0; i < len(unesc); i++ {
+			switch unesc[i] {
+			case '/', '?', '%':
+				return errors.New("disallowed delimiter in emoji segment")
+			}
+		}
+		return nil
+	}
+
+	for i := 0; i < len(unesc); i++ {
+		switch unesc[i] {
+		case '/', '?', '#', '%':
+			return errors.New("disallowed delimiter in path segment")
+		}
+	}
+	return nil
+}
+
+func containsDotSubsegment(s string) bool {
+	rest := s
+	for {
+		var part string
+		slash := strings.IndexByte(rest, '/')
+		if slash < 0 {
+			part = rest
+		} else {
+			part = rest[:slash]
+		}
+		if part == "." || part == ".." {
+			return true
+		}
+		if slash < 0 {
+			return false
+		}
+		rest = rest[slash+1:]
+	}
+}
+
+func containsEncodedTraversal(s string) bool {
+	if !strings.ContainsRune(s, '%') {
+		return false
+	}
+	lower := strings.ToLower(s)
+	for _, bad := range []string{"%00", "%0a", "%0d", "%2e", "%2f", "%5c"} {
+		if strings.Contains(lower, bad) {
+			return true
+		}
+	}
+	return false
+}
+
 func redactedURL(rawurl string) string {
 	u, err := url.Parse(rawurl)
 	if err != nil {
 		return redactedURLString(rawurl)
 	}
 
-	parts := strings.Split(u.Path, "/")
+	escaped := u.EscapedPath()
+	parts := strings.Split(escaped, "/")
+	changed := false
 	for i, part := range parts {
-		if (part == "webhooks" || part == "interactions") && i+2 < len(parts) {
+		if (part == "webhooks" || part == "interactions") && i+2 < len(parts) && parts[i+2] != "" {
 			parts[i+2] = redactedURLValue
+			changed = true
 		}
 	}
-	u.Path = strings.Join(parts, "/")
+	if changed {
+		newRawPath := strings.Join(parts, "/")
+		u.RawPath = newRawPath
+		if unesc, uerr := url.PathUnescape(newRawPath); uerr == nil {
+			u.Path = unesc
+		} else {
+			u.Path = newRawPath
+			u.RawPath = ""
+		}
+	}
 
 	return u.String()
 }
@@ -1761,7 +1955,9 @@ func (s *Session) GuildMemberDeleteWithReason(guildID, userID, reason string, op
 
 	uri := EndpointGuildMember(guildID, userID)
 	if reason != "" {
-		uri += "?reason=" + url.QueryEscape(reason)
+		v := url.Values{}
+		v.Set("reason", reason)
+		uri += "?" + v.Encode()
 	}
 
 	_, err = s.RequestWithBucketID("DELETE", uri, nil, EndpointGuildMember(guildID, ""), options...)
@@ -2195,7 +2391,9 @@ func (s *Session) GuildPruneCount(guildID string, days uint32, options ...Reques
 		Pruned uint32 `json:"pruned"`
 	}{}
 
-	uri := EndpointGuildPrune(guildID) + "?days=" + strconv.FormatUint(uint64(days), 10)
+	v := url.Values{}
+	v.Set("days", strconv.FormatUint(uint64(days), 10))
+	uri := EndpointGuildPrune(guildID) + "?" + v.Encode()
 	body, err := s.RequestWithBucketID("GET", uri, nil, EndpointGuildPrune(guildID), options...)
 	if err != nil {
 		return
@@ -4340,8 +4538,6 @@ func interactionResponseBucketID(interactionID string) string {
 // emojiID   : Either the unicode emoji for the reaction, or a guild emoji identifier in name:id format (e.g. "hello:1234567654321")
 func (s *Session) MessageReactionAdd(channelID, messageID, emojiID string, options ...RequestOption) error {
 
-	// emoji such as  #⃣ need to have # escaped
-	emojiID = strings.Replace(emojiID, "#", "%23", -1)
 	_, err := s.RequestWithBucketID("PUT", EndpointMessageReaction(channelID, messageID, emojiID, "@me"), nil, EndpointMessageReaction(channelID, "", "", ""), options...)
 
 	return err
@@ -4354,8 +4550,6 @@ func (s *Session) MessageReactionAdd(channelID, messageID, emojiID string, optio
 // userID	 : @me or ID of the user to delete the reaction for.
 func (s *Session) MessageReactionRemove(channelID, messageID, emojiID, userID string, options ...RequestOption) error {
 
-	// emoji such as  #⃣ need to have # escaped
-	emojiID = strings.Replace(emojiID, "#", "%23", -1)
 	_, err := s.RequestWithBucketID("DELETE", EndpointMessageReaction(channelID, messageID, emojiID, userID), nil, EndpointMessageReaction(channelID, "", "", ""), options...)
 
 	return err
@@ -4377,8 +4571,6 @@ func (s *Session) MessageReactionsRemoveAll(channelID, messageID string, options
 // emojiID   : The emoji ID
 func (s *Session) MessageReactionsRemoveEmoji(channelID, messageID, emojiID string, options ...RequestOption) error {
 
-	// emoji such as  #⃣ need to have # escaped
-	emojiID = strings.Replace(emojiID, "#", "%23", -1)
 	_, err := s.RequestWithBucketID("DELETE", EndpointMessageReactions(channelID, messageID, emojiID), nil, EndpointMessageReactions(channelID, messageID, emojiID), options...)
 
 	return err
@@ -4397,8 +4589,6 @@ func (s *Session) MessageReactions(channelID, messageID, emojiID string, limit i
 
 // MessageReactionsByType gets all the users who used a specific reaction type for an emoji.
 func (s *Session) MessageReactionsByType(channelID, messageID, emojiID string, reactionType ReactionType, limit int, beforeID, afterID string, options ...RequestOption) (st []*User, err error) {
-	// emoji such as  #⃣ need to have # escaped
-	emojiID = strings.Replace(emojiID, "#", "%23", -1)
 	uri := EndpointMessageReactions(channelID, messageID, emojiID)
 
 	v := url.Values{}

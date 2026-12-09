@@ -2555,7 +2555,9 @@ func (r *Role) IconURL(size string) string {
 	URL := EndpointRoleIcon(r.ID, r.Icon)
 
 	if size != "" {
-		return URL + "?size=" + size
+		v := url.Values{}
+		v.Set("size", size)
+		return URL + "?" + v.Encode()
 	}
 	return URL
 }

@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"mime/multipart"
 	"net/textproto"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -123,7 +124,9 @@ func avatarURL(avatarHash, defaultAvatarURL, staticAvatarURL, animatedAvatarURL,
 	}
 
 	if size != "" {
-		return URL + "?size=" + size
+		v := url.Values{}
+		v.Set("size", size)
+		return URL + "?" + v.Encode()
 	}
 	return URL
 }
@@ -139,7 +142,9 @@ func bannerURL(bannerHash, staticBannerURL, animatedBannerURL, size string) stri
 	}
 
 	if size != "" {
-		return URL + "?size=" + size
+		v := url.Values{}
+		v.Set("size", size)
+		return URL + "?" + v.Encode()
 	}
 	return URL
 }
@@ -155,7 +160,9 @@ func iconURL(iconHash, staticIconURL, animatedIconURL, size string) string {
 	}
 
 	if size != "" {
-		return URL + "?size=" + size
+		v := url.Values{}
+		v.Set("size", size)
+		return URL + "?" + v.Encode()
 	}
 	return URL
 }
