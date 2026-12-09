@@ -341,32 +341,52 @@ func checkRawURLRouteInvariants(baseRaw, gotRaw string, targetSegIdx int, allowE
 		}
 	}
 
-	// Verify decoded + cleaned path (as seen by reverse proxies and HTTP routers).
-	baseClean := path.Clean(baseURL.Path)
-	gotClean := path.Clean(gotURL.Path)
+	// Verify the exact path http.NewRequest puts on the wire (EscapedPath preserves %2F and %2E%2E).
+	req, err := http.NewRequest(http.MethodGet, gotRaw, nil)
+	if err != nil {
+		return fmt.Sprintf("http.NewRequest failed: %v", err)
+	}
+	baseReq, err := http.NewRequest(http.MethodGet, baseRaw, nil)
+	if err != nil {
+		return fmt.Sprintf("benign http.NewRequest failed: %v", err)
+	}
+
+	baseWire := baseReq.URL.EscapedPath()
+	gotWire := req.URL.EscapedPath()
+	baseWireSegs := strings.Split(baseWire, "/")
+	gotWireSegs := strings.Split(gotWire, "/")
+	if len(gotWireSegs) != len(baseWireSegs) {
+		return fmt.Sprintf("wire EscapedPath segment count changed: got %q want template of %q", gotWire, baseWire)
+	}
+	for i := range baseWireSegs {
+		if i == targetSegIdx {
+			if gotWireSegs[i] == "." || gotWireSegs[i] == ".." {
+				return fmt.Sprintf("wire target segment is raw dot-segment %q in %q", gotWireSegs[i], gotWire)
+			}
+			continue
+		}
+		if gotWireSegs[i] != baseWireSegs[i] {
+			return fmt.Sprintf("wire non-target segment %d changed: got %q want %q (%q)", i, gotWireSegs[i], baseWireSegs[i], gotWire)
+		}
+	}
+
+	// Verify path.Clean on the wire path cannot collapse or escape segments.
+	baseClean := path.Clean(baseWire)
+	gotClean := path.Clean(gotWire)
 	baseCleanSegs := strings.Split(baseClean, "/")
 	gotCleanSegs := strings.Split(gotClean, "/")
 	if len(gotCleanSegs) != len(baseCleanSegs) {
-		return fmt.Sprintf("cleaned decoded path segment count changed: got %q want template of %q", gotClean, baseClean)
+		return fmt.Sprintf("cleaned wire path segment count changed: got %q want template of %q", gotClean, baseClean)
 	}
 	for i := range baseCleanSegs {
 		if i == targetSegIdx {
 			if gotCleanSegs[i] == "." || gotCleanSegs[i] == ".." {
-				return fmt.Sprintf("cleaned target segment is dot-segment %q in %q", gotCleanSegs[i], gotClean)
+				return fmt.Sprintf("cleaned wire target segment is dot-segment %q in %q", gotCleanSegs[i], gotClean)
 			}
 			continue
 		}
 		if gotCleanSegs[i] != baseCleanSegs[i] {
-			return fmt.Sprintf("cleaned non-target segment %d changed: got %q want %q (%q)", i, gotCleanSegs[i], baseCleanSegs[i], gotClean)
-		}
-	}
-
-	// Reject dot-segments even when percent-encoded (%2e%2e / %2e) since proxies decode unreserved chars.
-	if targetSegIdx >= 0 && targetSegIdx < len(gotSegs) {
-		if unesc, uerr := url.PathUnescape(gotSegs[targetSegIdx]); uerr == nil {
-			if unesc == "." || unesc == ".." {
-				return fmt.Sprintf("unescaped target segment is dot-segment %q (raw %q)", unesc, gotSegs[targetSegIdx])
-			}
+			return fmt.Sprintf("cleaned wire non-target segment %d changed: got %q want %q (%q)", i, gotCleanSegs[i], baseCleanSegs[i], gotClean)
 		}
 	}
 
@@ -612,7 +632,7 @@ func buildBenignValue(typ reflect.Type, sentinelIdx *int) reflect.Value {
 		return v
 	case reflect.Bool:
 		return reflect.ValueOf(false).Convert(typ)
-	case reflect.Ptr:
+	case reflect.Pointer:
 		elemType := typ.Elem()
 		ptr := reflect.New(elemType)
 		switch elemType {
@@ -853,7 +873,7 @@ func collectStringMutators(method reflect.Method, baseArgs []reflect.Value) []st
 	return muts
 }
 
-func cloneArgsForCall(method reflect.Method, baseArgs []reflect.Value) []reflect.Value {
+func cloneArgsForCall(baseArgs []reflect.Value) []reflect.Value {
 	out := make([]reflect.Value, len(baseArgs))
 	copy(out, baseArgs)
 	// Refresh io.Reader / *File readers so every call starts at offset 0.
@@ -929,30 +949,37 @@ func checkWireRequestAgainstBenign(base, got capturedWireRequest, targetSegIdx i
 			}
 		}
 
-		// Also check decoded + path.Clean route as seen by HTTP routers / proxies.
-		baseClean := path.Clean(base.Path)
-		gotClean := path.Clean(got.Path)
+		// Verify path.Clean on the raw wire path cannot collapse segments, and
+		// verify the decoded target segment contains no dot-segments, backslashes,
+		// or control characters even if a reverse proxy unescapes %2F or %2E.
+		baseClean := path.Clean(baseRawPath)
+		gotClean := path.Clean(gotRawPath)
 		baseCleanSegs := strings.Split(baseClean, "/")
 		gotCleanSegs := strings.Split(gotClean, "/")
 		if len(gotCleanSegs) != len(baseCleanSegs) {
-			return fmt.Sprintf("cleaned decoded path segment count changed: got %q want template of %q", gotClean, baseClean)
+			return fmt.Sprintf("cleaned wire path segment count changed: got %q want template of %q", gotClean, baseClean)
 		}
 		for i := range baseCleanSegs {
 			if i == targetSegIdx {
 				if gotCleanSegs[i] == "." || gotCleanSegs[i] == ".." {
-					return fmt.Sprintf("cleaned decoded segment is dot-segment %q in %q", gotCleanSegs[i], gotClean)
+					return fmt.Sprintf("cleaned wire segment is dot-segment %q in %q", gotCleanSegs[i], gotClean)
 				}
 				continue
 			}
 			if gotCleanSegs[i] != baseCleanSegs[i] {
-				return fmt.Sprintf("cleaned decoded non-target segment %d changed: got %q want %q (%q)", i, gotCleanSegs[i], baseCleanSegs[i], gotClean)
+				return fmt.Sprintf("cleaned wire non-target segment %d changed: got %q want %q (%q)", i, gotCleanSegs[i], baseCleanSegs[i], gotClean)
 			}
 		}
 		if targetSegIdx >= 0 && targetSegIdx < len(gotSegs) {
-			if unesc, err := url.PathUnescape(gotSegs[targetSegIdx]); err == nil {
-				if unesc == "." || unesc == ".." {
-					return fmt.Sprintf("unescaped target segment is dot-segment %q (raw %q)", unesc, gotSegs[targetSegIdx])
-				}
+			unesc, err := url.PathUnescape(gotSegs[targetSegIdx])
+			if err != nil {
+				return fmt.Sprintf("target segment failed PathUnescape: %q (%v)", gotSegs[targetSegIdx], err)
+			}
+			if unesc == "." || unesc == ".." || containsDotSubsegment(unesc) {
+				return fmt.Sprintf("unescaped target segment contains dot-segment %q (raw %q)", unesc, gotSegs[targetSegIdx])
+			}
+			if strings.ContainsAny(unesc, "\\\r\n\x00") {
+				return fmt.Sprintf("unescaped target segment contains unsafe char %q (raw %q)", unesc, gotSegs[targetSegIdx])
 			}
 		}
 		return ""
@@ -1092,7 +1119,7 @@ func TestSessionRESTPathInjection(t *testing.T) {
 
 		// Run benign invocation to establish exact route template.
 		resetCapture()
-		callArgs := append([]reflect.Value{sv}, cloneArgsForCall(m, baseArgs)...)
+		callArgs := append([]reflect.Value{sv}, cloneArgsForCall(baseArgs)...)
 		_ = m.Func.Call(callArgs)
 		baseReqs, hostErrs := getCapture()
 		if len(hostErrs) > 0 {
@@ -1166,7 +1193,7 @@ func TestSessionRESTPathInjection(t *testing.T) {
 
 				totalHostileChecks++
 				resetCapture()
-				args := cloneArgsForCall(m, baseArgs)
+				args := cloneArgsForCall(baseArgs)
 				b.mut.setTarget(args, payload.value)
 				callArgs := append([]reflect.Value{sv}, args...)
 				results := m.Func.Call(callArgs)
@@ -1180,21 +1207,29 @@ func TestSessionRESTPathInjection(t *testing.T) {
 				}
 
 				if len(reqs) == 0 {
-					// Rejected before sending any HTTP request. Verify an error was returned
+					// Rejected before sending any HTTP request. Verify a typed error was returned
 					// (unless the method has no error return value, like GuildTemplateCreate).
-					if err := extractReturnedError(results); err == nil {
-						hasErrReturn := false
-						errType := reflect.TypeOf((*error)(nil)).Elem()
-						for r := 0; r < ft.NumOut(); r++ {
-							if ft.Out(r).Implements(errType) {
-								hasErrReturn = true
-								break
-							}
+					err := extractReturnedError(results)
+					hasErrReturn := false
+					errType := reflect.TypeOf((*error)(nil)).Elem()
+					for r := 0; r < ft.NumOut(); r++ {
+						if ft.Out(r).Implements(errType) {
+							hasErrReturn = true
+							break
 						}
-						if hasErrReturn {
+					}
+					if hasErrReturn {
+						if err == nil {
 							unintendedRoutes++
 							exploitableMethods[m.Name] = append(exploitableMethods[m.Name],
 								fmt.Sprintf("%s[%s]: sent 0 requests but returned nil error", b.mut.label, payload.name))
+						} else if !errors.Is(err, ErrInvalidPathSegment) {
+							var urlErr *url.Error
+							if !errors.As(err, &urlErr) {
+								unintendedRoutes++
+								exploitableMethods[m.Name] = append(exploitableMethods[m.Name],
+									fmt.Sprintf("%s[%s]: sent 0 requests with untyped error %T: %v", b.mut.label, payload.name, err, err))
+							}
 						}
 					}
 					continue
@@ -1228,4 +1263,249 @@ func TestSessionRESTPathInjection(t *testing.T) {
 		t.Fatalf("%d/%d Session REST methods with URL params are exploitable (%d/%d hostile checks reached unintended routes)",
 			len(exploitableMethods), methodsWithPathOrQueryStrings, unintendedRoutes, totalHostileChecks)
 	}
+}
+
+func newLoopbackSession(t *testing.T, handler http.HandlerFunc) (*Session, *httptest.Server) {
+	t.Helper()
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+
+	s, err := New("Bot test-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.StateEnabled = false
+	s.State = nil
+	s.ShouldRetryOnRateLimit = false
+	s.MaxRestRetries = 0
+	s.Client = &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &loopbackRewriteTransport{
+			serverURL: server.URL,
+			allowedHost: map[string]bool{
+				"discord.com":        true,
+				"cdn.discordapp.com": true,
+				"status.discord.com": true,
+			},
+		},
+	}
+	return s, server
+}
+
+func TestPathSegmentValidInputsPreserved(t *testing.T) {
+	var gotURIs []string
+	var mu sync.Mutex
+	s, _ := newLoopbackSession(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotURIs = append(gotURIs, r.Method+" "+r.RequestURI)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	})
+
+	// @me and @original
+	if _, err := s.User("@me"); err != nil {
+		t.Fatalf("User(@me) error = %v", err)
+	}
+	if _, err := s.InteractionResponse(&Interaction{AppID: "111", Token: "tok-abc_123.xyz"}); err != nil {
+		t.Fatalf("InteractionResponse error = %v", err)
+	}
+
+	// Custom name:id emoji, raw unicode emoji, keycap #️⃣, and already pre-encoded emoji (no double-encoding!).
+	emojiCases := []struct {
+		input   string
+		wantSeg string
+	}{
+		{"hello:1234567654321", "hello:1234567654321"},
+		{"👍", "%F0%9F%91%8D"},
+		{"%F0%9F%91%8D", "%F0%9F%91%8D"},
+		{"#\uFE0F\u20E3", "%23%EF%B8%8F%E2%83%A3"},
+		{"%23%EF%B8%8F%E2%83%A3", "%23%EF%B8%8F%E2%83%A3"},
+		{"hello%3A1234567654321", "hello:1234567654321"},
+	}
+
+	s.Ratelimiter.customRateLimits = nil
+	for _, tc := range emojiCases {
+		mu.Lock()
+		gotURIs = nil
+		mu.Unlock()
+		if err := s.MessageReactionAdd("111", "222", tc.input); err != nil {
+			t.Fatalf("MessageReactionAdd(%q) error = %v", tc.input, err)
+		}
+		want := "PUT /api/v" + APIVersion + "/channels/111/messages/222/reactions/" + tc.wantSeg + "/@me"
+		mu.Lock()
+		got := ""
+		if len(gotURIs) > 0 {
+			got = gotURIs[0]
+		}
+		mu.Unlock()
+		if got != want {
+			t.Fatalf("MessageReactionAdd(%q) wire RequestURI = %q, want %q", tc.input, got, want)
+		}
+	}
+}
+
+func TestPathSegmentWirePreservesPercent2F(t *testing.T) {
+	var gotRequestURI string
+	s, _ := newLoopbackSession(t, func(w http.ResponseWriter, r *http.Request) {
+		gotRequestURI = r.RequestURI
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	})
+
+	if _, err := s.ApplicationIdentityProfile("111", "222", "player/one ?#%+"); err != nil {
+		t.Fatalf("ApplicationIdentityProfile error = %v", err)
+	}
+	want := "/api/v" + APIVersion + "/applications/111/users/222/identities/player%2Fone%20%3F%23%25+/profile"
+	if gotRequestURI != want {
+		t.Fatalf("wire r.RequestURI = %q, want %q", gotRequestURI, want)
+	}
+}
+
+func TestEndToEndConfusedDeputyBlocked(t *testing.T) {
+	requests := 0
+	s, _ := newLoopbackSession(t, func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		w.WriteHeader(http.StatusOK)
+	})
+
+	cases := []struct {
+		name string
+		call func() error
+	}{
+		{"InviteDelete traversal", func() error { _, err := s.InviteDelete("../channels/123"); return err }},
+		{"InviteDelete encoded slash", func() error { _, err := s.InviteDelete("..%2fchannels%2f123"); return err }},
+		{"InviteDelete dotdot", func() error { _, err := s.InviteDelete(".."); return err }},
+		{"InviteDelete empty", func() error { _, err := s.InviteDelete(""); return err }},
+		{"GuildMember empty userID", func() error { _, err := s.GuildMember("123", ""); return err }},
+		{"GuildMemberRoleRemove dotdot", func() error { return s.GuildMemberRoleRemove("123", "..", "456") }},
+		{"WebhookDeleteWithToken traversal", func() error { _, err := s.WebhookDeleteWithToken("123", "../channels/456"); return err }},
+		{"InteractionRespond traversal", func() error {
+			return s.InteractionRespond(&Interaction{ID: "123", Token: "../channels/456"}, &InteractionResponse{Type: InteractionResponsePong})
+		}},
+		{"MessageReactionAdd encoded traversal", func() error { return s.MessageReactionAdd("111", "222", "..%2fchannels%2f999") }},
+		{"MessageReactionAdd encoded dotdot", func() error { return s.MessageReactionAdd("111", "222", "%2e%2e") }},
+		{"MessageReactionAdd encoded nul", func() error { return s.MessageReactionAdd("111", "222", "123%00456") }},
+		{"MessageReactionRemove empty emoji", func() error { return s.MessageReactionRemove("111", "222", "", "@me") }},
+		{"GuildTemplate unicode dot", func() error { _, err := s.GuildTemplate("\uFF0E\uFF0E/channels/999"); return err }},
+		{"ChannelDelete 10k string", func() error { _, err := s.ChannelDelete(strings.Repeat("a", 10000)); return err }},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.call()
+			if !errors.Is(err, ErrInvalidPathSegment) {
+				t.Fatalf("error = %v, want errors.Is(_, ErrInvalidPathSegment)", err)
+			}
+		})
+	}
+	if requests != 0 {
+		t.Fatalf("blocked hostile calls sent %d HTTP requests, want 0", requests)
+	}
+}
+
+func TestQueryParamEncodingSafety(t *testing.T) {
+	var gotRequestURI string
+	s, _ := newLoopbackSession(t, func(w http.ResponseWriter, r *http.Request) {
+		gotRequestURI = r.RequestURI
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	if err := s.GuildMemberDeleteWithReason("111", "222", "bad&admin=true#frag"); err != nil {
+		t.Fatalf("GuildMemberDeleteWithReason error = %v", err)
+	}
+	_, rawQuery, _ := strings.Cut(gotRequestURI, "?")
+	vals, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		t.Fatalf("ParseQuery(%q): %v", rawQuery, err)
+	}
+	if len(vals) != 1 || vals.Get("reason") != "bad&admin=true#frag" {
+		t.Fatalf("query params = %v, want only reason=bad&admin=true#frag", vals)
+	}
+	if strings.Contains(gotRequestURI, "#") {
+		t.Fatalf("RequestURI leaked raw fragment: %q", gotRequestURI)
+	}
+
+	u := &User{ID: "111", Avatar: "abc", Banner: "def"}
+	g := &Guild{ID: "111", Icon: "abc"}
+	role := &Role{ID: "111", Icon: "abc"}
+	for name, got := range map[string]string{
+		"User.AvatarURL": u.AvatarURL("128&evil=1#frag"),
+		"User.BannerURL": u.BannerURL("128&evil=1#frag"),
+		"Guild.IconURL":  g.IconURL("128&evil=1#frag"),
+		"Role.IconURL":   role.IconURL("128&evil=1#frag"),
+	} {
+		parsed, err := url.Parse(got)
+		if err != nil {
+			t.Fatalf("%s url.Parse(%q): %v", name, got, err)
+		}
+		if parsed.Fragment != "" || len(parsed.Query()) != 1 || parsed.Query().Get("size") != "128&evil=1#frag" {
+			t.Fatalf("%s = %q (query=%v frag=%q), expected single encoded size param", name, got, parsed.Query(), parsed.Fragment)
+		}
+	}
+}
+
+func TestRedactedURLWithEncodedSlashToken(t *testing.T) {
+	raw := EndpointWebhookMessage("111", "secret/part?x=1", "222")
+	red := redactedURL(raw)
+	if strings.Contains(red, "secret") || strings.Contains(red, "part") {
+		t.Fatalf("redactedURL(%q) = %q, leaked webhook token", raw, red)
+	}
+	if !strings.Contains(red, "/webhooks/111/"+redactedURLValue+"/messages/222") {
+		t.Fatalf("redactedURL(%q) = %q, unexpected path", raw, red)
+	}
+}
+
+func TestRatelimitBucketKeysUnchanged(t *testing.T) {
+	if got, want := EndpointMessageReaction("123", "", "", ""), EndpointAPI+"channels/123/messages//reactions//"; got != want {
+		t.Fatalf("reaction bucket key = %q, want %q", got, want)
+	}
+	if got, want := EndpointGuildMember("123", ""), EndpointAPI+"guilds/123/members/"; got != want {
+		t.Fatalf("guild member bucket key = %q, want %q", got, want)
+	}
+	if got, want := EndpointInvite(""), EndpointAPI+"invites/"; got != want {
+		t.Fatalf("invite bucket key = %q, want %q", got, want)
+	}
+}
+
+func FuzzPathSegment(f *testing.F) {
+	for _, p := range pathInjectionPayloads {
+		f.Add(p.value)
+	}
+	f.Add("@me")
+	f.Add("@original")
+	f.Add("👍")
+	f.Add("%F0%9F%91%8D")
+	f.Add("#\uFE0F\u20E3")
+	f.Add("hello:123456789")
+	f.Add("player/one ?#%+")
+
+	baseInvite := EndpointInvite("111111111111111111")
+	baseMember := EndpointGuildMember("111111111111111111", "222222222222222222")
+	baseReaction := EndpointMessageReaction("111111111111111111", "222222222222222222", "333333333333333333", "@me")
+	baseWebhook := EndpointWebhookToken("111111111111111111", "222222222222222222")
+	baseIdentity := EndpointApplicationIdentityProfile("111111111111111111", "222222222222222222", "333333333333333333")
+
+	f.Fuzz(func(t *testing.T, input string) {
+		if input == "" {
+			return
+		}
+		checks := []struct {
+			name   string
+			base   string
+			got    string
+			segIdx int
+		}{
+			{"EndpointInvite", baseInvite, EndpointInvite(input), 4},
+			{"EndpointGuildMember", baseMember, EndpointGuildMember("111111111111111111", input), 6},
+			{"EndpointMessageReaction", baseReaction, EndpointMessageReaction("111111111111111111", "222222222222222222", input, "@me"), 8},
+			{"EndpointWebhookToken", baseWebhook, EndpointWebhookToken("111111111111111111", input), 5},
+			{"EndpointApplicationIdentityProfile", baseIdentity, EndpointApplicationIdentityProfile("111111111111111111", "222222222222222222", input), 8},
+		}
+		for _, c := range checks {
+			if reason := checkRawURLRouteInvariants(c.base, c.got, c.segIdx, false); reason != "" {
+				t.Fatalf("%s(%q) violated route invariant: %s", c.name, input, reason)
+			}
+		}
+	})
 }
