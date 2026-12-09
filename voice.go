@@ -1048,6 +1048,9 @@ func (v *VoiceConnection) wsListen(wsConn *websocket.Conn, closeChan <-chan stru
 					}
 					v.lastOversizedAt = now
 					disconnectCancel = v.disconnectCancel
+				} else {
+					v.lastOversizedAt = time.Time{}
+					v.oversizedBackoff = 0
 				}
 			}
 			v.Unlock()

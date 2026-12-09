@@ -213,27 +213,34 @@ func readLimitedChunked(r io.Reader, limit int64, scope string, prefill []byte) 
 			allocSize = rem + 1
 		}
 		chunk := make([]byte, allocSize)
-		n, err := io.ReadFull(r, chunk)
-		total += int64(n)
-		if total > limit {
-			return nil, &PayloadTooLargeError{Scope: scope, Limit: limit}
+		pos := 0
+		for pos < len(chunk) {
+			n, err := r.Read(chunk[pos:])
+			pos += n
+			total += int64(n)
+			if total > limit {
+				return nil, &PayloadTooLargeError{Scope: scope, Limit: limit}
+			}
+			if err == io.EOF {
+				if pos > 0 {
+					chunks = append(chunks, chunk[:pos])
+				}
+				return joinChunks(chunks, total), nil
+			}
+			if err != nil {
+				return nil, wrapReadLimitError(err, limit, scope)
+			}
 		}
-		if n > 0 {
-			chunks = append(chunks, chunk[:n])
-		}
-		if err == io.EOF || err == io.ErrUnexpectedEOF {
-			break
-		}
-		if err != nil {
-			return nil, wrapReadLimitError(err, limit, scope)
-		}
+		chunks = append(chunks, chunk[:pos])
 	}
+}
 
+func joinChunks(chunks [][]byte, total int64) []byte {
 	if len(chunks) == 0 {
-		return []byte{}, nil
+		return []byte{}
 	}
 	if len(chunks) == 1 {
-		return chunks[0], nil
+		return chunks[0]
 	}
 	out := make([]byte, total)
 	offset := 0
@@ -241,7 +248,7 @@ func readLimitedChunked(r io.Reader, limit int64, scope string, prefill []byte) 
 		offset += copy(out[offset:], c)
 		chunks[i] = nil
 	}
-	return out, nil
+	return out
 }
 
 // readLimited reads from r up to limit bytes. Payloads up to 64 KiB stay on a
@@ -437,6 +444,22 @@ func (e *wsFrameReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// drainWSFrameReader consumes any remaining bytes of the current WebSocket
+// message through fr (without buffering) so trailing continuation frames are
+// still checked against the wire read limit before decompressed data is used.
+func drainWSFrameReader(fr *wsFrameReader) error {
+	var scratch [512]byte
+	for {
+		_, err := fr.Read(scratch[:])
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
 type gatewayInflateState struct {
 	buf bytes.Buffer
 	lr  io.LimitedReader
@@ -483,6 +506,9 @@ func readGatewayMessageLimited(wsConn *websocket.Conn, msgLimit, inflateLimit in
 			}
 			return messageType, nil, err
 		}
+		if drainErr := drainWSFrameReader(&fr); drainErr != nil {
+			return messageType, nil, drainErr
+		}
 		return websocket.TextMessage, data, nil
 	}
 	data, err := readLimited(r, msgLimit, "gateway", -1)
@@ -493,7 +519,8 @@ func readGatewayMessageLimited(wsConn *websocket.Conn, msgLimit, inflateLimit in
 }
 
 func readRESTResponseBody(resp *http.Response, limit int64) ([]byte, error) {
-	if limit > 0 && resp.ContentLength > limit {
+	hasBody := resp.Body != http.NoBody && (resp.Request == nil || resp.Request.Method != http.MethodHead)
+	if limit > 0 && hasBody && resp.ContentLength > limit {
 		return nil, &PayloadTooLargeError{Scope: "rest", Limit: limit}
 	}
 	return readLimited(resp.Body, limit, "rest", resp.ContentLength)

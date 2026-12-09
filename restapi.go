@@ -481,14 +481,17 @@ func (s *Session) requestWithLockedBucketAttempt(method, urlStr, contentType str
 
 	// Publish a known cooldown before releasing the bucket or reading a body
 	// that may stall or fail. Later body-derived deadlines can only extend it.
+	headerCooldownSet := false
+	isGlobalRateLimitHeader := strings.EqualFold(resp.Header.Get("X-Ratelimit-Global"), "true") || strings.EqualFold(resp.Header.Get("X-Ratelimit-Scope"), "global")
 	if resp.StatusCode == http.StatusTooManyRequests {
 		if retryAfter, parseErr := retryAfterHeader(resp.Header); parseErr == nil && retryAfter > 0 {
 			reset := time.Now().Add(retryAfter)
-			if strings.EqualFold(resp.Header.Get("X-Ratelimit-Global"), "true") || strings.EqualFold(resp.Header.Get("X-Ratelimit-Scope"), "global") {
+			if isGlobalRateLimitHeader {
 				bucket.setGlobalReset(reset)
 			} else {
 				bucket.setRetryReset(reset)
 			}
+			headerCooldownSet = true
 		}
 	}
 
@@ -499,6 +502,14 @@ func (s *Session) requestWithLockedBucketAttempt(method, urlStr, contentType str
 
 	response, err = readRESTResponseBody(resp, resolveByteLimit(cfg.MaxResponseBytes, DefaultMaxRESTResponseBytes))
 	if err != nil {
+		if resp.StatusCode == http.StatusTooManyRequests && !headerCooldownSet && errors.Is(err, ErrPayloadTooLarge) {
+			s.log(LogWarning, "%s returned an oversized 429 without Retry-After, pausing for %v", redactedURL(urlStr), nonJSONRateLimitCooldown)
+			if isGlobalRateLimitHeader {
+				bucket.setGlobalReset(time.Now().Add(nonJSONRateLimitCooldown))
+			} else {
+				bucket.setRetryReset(time.Now().Add(nonJSONRateLimitCooldown))
+			}
+		}
 		return
 	}
 

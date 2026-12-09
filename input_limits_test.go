@@ -667,6 +667,14 @@ func startHostileVoiceServers(t *testing.T) (gwSrv *httptest.Server, voiceSrv *h
 
 		if n > 1 && env.Op == 7 {
 			_ = conn.WriteJSON(map[string]any{"op": 9, "d": nil})
+			_ = conn.WriteJSON(map[string]any{
+				"op": 5,
+				"d": map[string]any{
+					"user_id":  "recovered-voice",
+					"ssrc":     42,
+					"speaking": 1,
+				},
+			})
 			for {
 				if _, _, err := conn.ReadMessage(); err != nil {
 					return
@@ -1011,26 +1019,22 @@ func TestHostileInputChild(t *testing.T) {
 		}
 		defer vc.Close()
 
-		vc.RLock()
-		origConn := vc.wsConn
-		vc.RUnlock()
-
-		// Wait for the hostile 1 GiB voice frame to drop origConn and resume on a fresh conn.
-		reconnected := false
-		deadline := time.Now().Add(15 * time.Second)
-		for time.Now().Before(deadline) {
-			vc.RLock()
-			conn := vc.wsConn
-			vc.RUnlock()
-			if conn != nil && conn != origConn {
-				reconnected = true
-				break
+		resumedEvent := make(chan struct{}, 1)
+		vc.AddHandler(func(_ *VoiceConnection, vs *VoiceSpeakingUpdate) {
+			if vs != nil && vs.UserID == "recovered-voice" {
+				select {
+				case resumedEvent <- struct{}{}:
+				default:
+				}
 			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		if reconnected {
+		})
+
+		// Wait for the hostile 1 GiB voice frame to drop the original socket,
+		// finish Op 9 resume, and deliver the post-resume speaking event.
+		select {
+		case <-resumedEvent:
 			fmt.Println("RECONNECTED=true")
-		} else {
+		case <-time.After(15 * time.Second):
 			fmt.Println("RECONNECTED=false")
 		}
 		stopSampler()
@@ -1680,7 +1684,7 @@ func TestRealisticLargeLegitimatePayloadsSucceed(t *testing.T) {
 		if i > 0 {
 			readyBuf.WriteByte(',')
 		}
-		fmt.Fprintf(&readyBuf, `{"id":"%d","unavailable":true}`, 100000000000000000+i)
+		fmt.Fprintf(&readyBuf, `{"id":"%d","unavailable":true}`, int64(100000000000000000)+int64(i))
 	}
 	readyBuf.WriteString(`]}}`)
 	readyJSON := readyBuf.Bytes()
@@ -1693,35 +1697,35 @@ func TestRealisticLargeLegitimatePayloadsSucceed(t *testing.T) {
 		if i > 0 {
 			guildBuf.WriteByte(',')
 		}
-		fmt.Fprintf(&guildBuf, `{"id":"%d","name":"role-%d","permissions":"1071698660929","position":%d}`, 200000000000000000+i, i, i)
+		fmt.Fprintf(&guildBuf, `{"id":"%d","name":"role-%d","permissions":"1071698660929","position":%d}`, int64(200000000000000000)+int64(i), i, i)
 	}
 	guildBuf.WriteString(`],"channels":[`)
 	for i := range 200 {
 		if i > 0 {
 			guildBuf.WriteByte(',')
 		}
-		fmt.Fprintf(&guildBuf, `{"id":"%d","guild_id":"999999999999999999","type":0,"name":"channel-%d","position":%d,"permission_overwrites":[{"id":"200000000000000001","type":0,"allow":"1024","deny":"0"}]}`, 300000000000000000+i, i, i)
+		fmt.Fprintf(&guildBuf, `{"id":"%d","guild_id":"999999999999999999","type":0,"name":"channel-%d","position":%d,"permission_overwrites":[{"id":"200000000000000001","type":0,"allow":"1024","deny":"0"}]}`, int64(300000000000000000)+int64(i), i, i)
 	}
 	guildBuf.WriteString(`],"emojis":[`)
 	for i := range 200 {
 		if i > 0 {
 			guildBuf.WriteByte(',')
 		}
-		fmt.Fprintf(&guildBuf, `{"id":"%d","name":"emoji_%d"}`, 400000000000000000+i, i)
+		fmt.Fprintf(&guildBuf, `{"id":"%d","name":"emoji_%d"}`, int64(400000000000000000)+int64(i), i)
 	}
 	guildBuf.WriteString(`],"members":[`)
 	for i := range 10000 {
 		if i > 0 {
 			guildBuf.WriteByte(',')
 		}
-		fmt.Fprintf(&guildBuf, `{"user":{"id":"%d","username":"user_%d","global_name":"User %d","avatar":"a_1b2c3d4e5f60718293a4b5c6d7e8f901","discriminator":"0"},"nick":"nick_%d","roles":["200000000000000001","200000000000000002"],"joined_at":"2024-03-01T12:34:56.789000+00:00","deaf":false,"mute":false}`, 500000000000000000+i, i, i, i)
+		fmt.Fprintf(&guildBuf, `{"user":{"id":"%d","username":"user_%d","global_name":"User %d","avatar":"a_1b2c3d4e5f60718293a4b5c6d7e8f901","discriminator":"0"},"nick":"nick_%d","roles":["200000000000000001","200000000000000002"],"joined_at":"2024-03-01T12:34:56.789000+00:00","deaf":false,"mute":false}`, int64(500000000000000000)+int64(i), i, i, i)
 	}
 	guildBuf.WriteString(`],"presences":[`)
 	for i := range 1000 {
 		if i > 0 {
 			guildBuf.WriteByte(',')
 		}
-		fmt.Fprintf(&guildBuf, `{"user":{"id":"%d"},"status":"online","client_status":{"desktop":"online"},"activities":[{"name":"Game %d","type":0}]}`, 500000000000000000+i, i)
+		fmt.Fprintf(&guildBuf, `{"user":{"id":"%d"},"status":"online","client_status":{"desktop":"online"},"activities":[{"name":"Game %d","type":0}]}`, int64(500000000000000000)+int64(i), i)
 	}
 	guildBuf.WriteString(`]}}`)
 	guildJSON := guildBuf.Bytes()
@@ -1801,7 +1805,7 @@ func TestRealisticLargeLegitimatePayloadsSucceed(t *testing.T) {
 			if i > 0 {
 				body.WriteByte(',')
 			}
-			fmt.Fprintf(&body, `{"user":{"id":"%d","username":"u%d"},"nick":"%s","roles":["1","2"]}`, 600000000000000000+i, i, padding)
+			fmt.Fprintf(&body, `{"user":{"id":"%d","username":"u%d"},"nick":"%s","roles":["1","2"]}`, int64(600000000000000000)+int64(i), i, padding)
 		}
 		body.WriteByte(']')
 		payload := body.Bytes()
@@ -1832,4 +1836,308 @@ func TestRealisticLargeLegitimatePayloadsSucceed(t *testing.T) {
 			t.Fatalf("len(members) = %d, want 1000", len(members))
 		}
 	})
+}
+
+func TestReadLimitedChunkedPreservesErrors(t *testing.T) {
+	t.Run("TruncatedUnexpectedEOF", func(t *testing.T) {
+		sent := 0
+		r := readerFunc(func(p []byte) (int, error) {
+			if sent >= int(limitedReadFastPathBytes)+1024 {
+				return 0, io.ErrUnexpectedEOF
+			}
+			n := len(p)
+			if sent+n > int(limitedReadFastPathBytes)+1024 {
+				n = int(limitedReadFastPathBytes) + 1024 - sent
+			}
+			for i := range n {
+				p[i] = 'a'
+			}
+			sent += n
+			return n, nil
+		})
+		_, err := readLimited(r, 1<<20, "rest", -1)
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("readLimited() error = %v, want io.ErrUnexpectedEOF", err)
+		}
+	})
+
+	t.Run("ErrorWithFullChunk", func(t *testing.T) {
+		boom := errors.New("stream reset on chunk boundary")
+		inChunked := false
+		sent := 0
+		r := readerFunc(func(p []byte) (int, error) {
+			if !inChunked {
+				if sent >= int(limitedReadFastPathBytes)+1 {
+					inChunked = true
+				} else {
+					n := min(len(p), int(limitedReadFastPathBytes)+1-sent)
+					for i := range n {
+						p[i] = 'b'
+					}
+					sent += n
+					return n, nil
+				}
+			}
+			for i := range p {
+				p[i] = 'c'
+			}
+			return len(p), boom
+		})
+		_, err := readLimited(r, 1<<20, "rest", -1)
+		if !errors.Is(err, boom) {
+			t.Fatalf("readLimited() error = %v, want %v", err, boom)
+		}
+	})
+}
+
+func TestRESTHeadAndOversized429Cooldown(t *testing.T) {
+	t.Run("HeadBodylessResponseNotRejectedByContentLength", func(t *testing.T) {
+		s, err := New("Bot test-token")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.MaxRESTResponseBytes = 1024
+		s.Client = &http.Client{
+			Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					Status:        "200 OK",
+					Header:        http.Header{"Content-Length": {"2048"}},
+					ContentLength: 2048,
+					Body:          http.NoBody,
+					Request:       r,
+				}, nil
+			}),
+		}
+
+		body, err := s.RequestWithBucketID(http.MethodHead, EndpointUser("123"), nil, EndpointUser("123"))
+		if err != nil {
+			t.Fatalf("HEAD RequestWithBucketID() error = %v, want nil", err)
+		}
+		if len(body) != 0 {
+			t.Fatalf("HEAD body len = %d, want 0", len(body))
+		}
+	})
+
+	t.Run("Oversized429WithoutRetryAfterRecordsFallbackCooldown", func(t *testing.T) {
+		for _, global := range []bool{false, true} {
+			name := "bucket"
+			if global {
+				name = "global"
+			}
+			t.Run(name, func(t *testing.T) {
+				s, err := New("Bot test-token")
+				if err != nil {
+					t.Fatal(err)
+				}
+				s.LogLevel = -1
+				s.MaxRESTResponseBytes = 64
+				s.Client = &http.Client{
+					Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+						hdr := http.Header{"Content-Type": {"text/html"}}
+						if global {
+							hdr.Set("X-Ratelimit-Global", "true")
+						}
+						return &http.Response{
+							StatusCode:    http.StatusTooManyRequests,
+							Status:        "429 Too Many Requests",
+							Header:        hdr,
+							ContentLength: -1,
+							Body:          io.NopCloser(strings.NewReader(strings.Repeat("<html>banned</html>", 20))),
+							Request:       r,
+						}, nil
+					}),
+				}
+
+				before := time.Now()
+				_, err = s.User("123")
+				if !errors.Is(err, ErrPayloadTooLarge) {
+					t.Fatalf("User() error = %v, want ErrPayloadTooLarge", err)
+				}
+
+				if global {
+					globalReset := time.Unix(0, atomic.LoadInt64(s.Ratelimiter.global))
+					if remaining := globalReset.Sub(before); remaining < nonJSONRateLimitCooldown-time.Second {
+						t.Fatalf("global cooldown = %v, want ~%v", remaining, nonJSONRateLimitCooldown)
+					}
+				} else {
+					bucket := s.Ratelimiter.GetBucket(EndpointUsers)
+					retryReset := time.Unix(0, bucket.retryUntil.Load())
+					if remaining := retryReset.Sub(before); remaining < nonJSONRateLimitCooldown-time.Second {
+						t.Fatalf("bucket cooldown = %v, want ~%v", remaining, nonJSONRateLimitCooldown)
+					}
+				}
+			})
+		}
+	})
+}
+
+func TestGatewayFragmentedZlibTrailingOverflowRejected(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	const capBytes int64 = 4096
+
+	writeFragmentedOverflow := func(conn *websocket.Conn, validZlib []byte) {
+		wc, err := conn.NextWriter(websocket.BinaryMessage)
+		if err != nil {
+			return
+		}
+		// Write complete valid zlib stream first, then flush oversized trailing bytes
+		// in the same WebSocket message so zlib hits EOF before WebSocket EOF.
+		_, _ = wc.Write(validZlib)
+		_, _ = wc.Write(bytes.Repeat([]byte{'Z'}, int(capBytes)*2))
+		_ = wc.Close()
+	}
+
+	t.Run("Hello", func(t *testing.T) {
+		helloZlib := compressedGatewayPayload(t, []byte(`{"op":10,"d":{"heartbeat_interval":45000}}`))
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			writeFragmentedOverflow(conn, helloZlib)
+			_, _, _ = conn.ReadMessage()
+		}))
+		defer srv.Close()
+
+		s, err := New("Bot test-token")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.LogLevel = -1
+		s.gateway = strings.Replace(srv.URL, "http://", "ws://", 1)
+		s.MaxGatewayMessageBytes = capBytes
+		s.MaxGatewayInflateBytes = capBytes
+
+		err = s.Open()
+		var tooLarge *PayloadTooLargeError
+		if !errors.Is(err, ErrPayloadTooLarge) || !errors.As(err, &tooLarge) || tooLarge.Scope != "gateway" {
+			t.Fatalf("Open() error = %v, want PayloadTooLargeError(gateway)", err)
+		}
+	})
+
+	t.Run("Listen", func(t *testing.T) {
+		msgZlib := compressedGatewayPayload(t, []byte(`{"op":0,"s":2,"t":"MESSAGE_CREATE","d":{"id":"1","channel_id":"2","content":"should-not-dispatch"}}`))
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			_ = conn.WriteJSON(map[string]any{"op": 10, "d": map[string]any{"heartbeat_interval": 45000}})
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+			_ = conn.WriteJSON(map[string]any{
+				"op": 0, "s": 1, "t": "READY",
+				"d": map[string]any{"v": 10, "session_id": "s", "user": map[string]any{"id": "1", "username": "b"}, "guilds": []any{}},
+			})
+			writeFragmentedOverflow(conn, msgZlib)
+			_, _, _ = conn.ReadMessage()
+		}))
+		defer srv.Close()
+
+		s, err := New("Bot test-token")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.LogLevel = -1
+		s.gateway = strings.Replace(srv.URL, "http://", "ws://", 1)
+		s.MaxGatewayMessageBytes = capBytes
+		s.MaxGatewayInflateBytes = capBytes
+		s.ShouldReconnectOnError = false
+
+		var dispatched atomic.Bool
+		disconnected := make(chan struct{}, 1)
+		s.AddHandler(func(_ *Session, _ *MessageCreate) {
+			dispatched.Store(true)
+		})
+		s.AddHandler(func(_ *Session, _ *Disconnect) {
+			select {
+			case disconnected <- struct{}{}:
+			default:
+			}
+		})
+
+		if err := s.Open(); err != nil {
+			t.Fatalf("Open() failed: %v", err)
+		}
+		defer func() { _ = s.Close() }()
+
+		select {
+		case <-disconnected:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for Disconnect on trailing WebSocket overflow")
+		}
+		if dispatched.Load() {
+			t.Fatal("decompressed event was dispatched despite oversized trailing WebSocket payload")
+		}
+	})
+}
+
+func TestVoiceOversizedBackoffResetsAfterOrdinaryFailure(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	var mode atomic.Int32 // 0 = oversized, 1 = ordinary close
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		if mode.Load() == 0 {
+			_ = conn.WriteMessage(websocket.TextMessage, bytes.Repeat([]byte{'x'}, 8192))
+			_, _, _ = conn.ReadMessage()
+			return
+		}
+		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseServiceRestart, ""), time.Now().Add(time.Second))
+	}))
+	defer srv.Close()
+
+	s, err := New("Bot test-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.LogLevel = -1
+	vc := &VoiceConnection{
+		session:          s,
+		LogLevel:         -1,
+		MaxMessageBytes:  4096,
+		disconnectCancel: make(chan struct{}),
+	}
+	runOne := func(m int32) {
+		mode.Store(m)
+		conn, _, err := websocket.DefaultDialer.Dial(strings.Replace(srv.URL, "http://", "ws://", 1), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		closeChan := make(chan struct{})
+		vc.Lock()
+		vc.wsConn = conn
+		vc.close = closeChan
+		vc.Unlock()
+		vc.wsListen(conn, closeChan)
+		vc.Close()
+	}
+
+	// Oversized -> ordinary failure -> oversized must reset streak and incur 0 backoff.
+	runOne(0)
+	runOne(1)
+	vc.RLock()
+	if !vc.lastOversizedAt.IsZero() || vc.oversizedBackoff != 0 {
+		t.Fatalf("after ordinary failure: lastOversizedAt=%v backoff=%v, want zero", vc.lastOversizedAt, vc.oversizedBackoff)
+	}
+	vc.RUnlock()
+
+	runOne(0)
+	vc.Lock()
+	if !vc.disconnecting && vc.disconnectCancel != nil {
+		close(vc.disconnectCancel)
+	}
+	vc.disconnecting = true
+	bAfterReset := vc.oversizedBackoff
+	vc.Unlock()
+	if bAfterReset != 0 {
+		t.Fatalf("first oversized failure after ordinary reset had backoff=%v, want 0", bAfterReset)
+	}
 }

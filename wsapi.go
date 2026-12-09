@@ -906,9 +906,9 @@ func (b *gatewayReadBuffer) readMessageWithLimits(wsConn *websocket.Conn, msgLim
 		if closeErr := releaseGatewayZlibReader(z); readErr == nil {
 			readErr = closeErr
 		}
-		transportErr := b.frameReader.transport
-		b.frameReader.r = nil
 		if readErr != nil {
+			transportErr := b.frameReader.transport
+			b.frameReader.r = nil
 			releasePooledBytesBuffer(&gatewayReadBufferPool, buf, maxPooledGatewayReadBuffer)
 			if transportErr != nil {
 				return messageType, nil, transportErr
@@ -917,6 +917,12 @@ func (b *gatewayReadBuffer) readMessageWithLimits(wsConn *websocket.Conn, msgLim
 				return messageType, nil, readErr
 			}
 			return messageType, nil, &gatewayCorruptFrameError{err: readErr}
+		}
+		drainErr := drainWSFrameReader(&b.frameReader)
+		b.frameReader.r = nil
+		if drainErr != nil {
+			releasePooledBytesBuffer(&gatewayReadBufferPool, buf, maxPooledGatewayReadBuffer)
+			return messageType, nil, drainErr
 		}
 		if usedBuf {
 			b.buf = buf
