@@ -586,19 +586,7 @@ func (gc *guildCache) removeMemberLocked(s *State, userID string) (*Member, erro
 	gc.membersBacking = members
 	gc.guild.Members = members[:last:last]
 	if gc.membersHasDuplicates {
-		firstSlot := -1
-		var lastMatch *Member
-		for i, m := range members {
-			if m != nil && m.User != nil && m.User.ID == userID {
-				if firstSlot < 0 {
-					firstSlot = i
-				}
-				lastMatch = m
-			}
-		}
-		if firstSlot >= 0 {
-			gc.members[userID] = memberEntry{member: lastMatch, slot: firstSlot}
-		}
+		gc.rebuildMembers(members)
 	}
 	return entry.member, nil
 }
@@ -686,12 +674,7 @@ func (gc *guildCache) removePresenceLocked(s *State, userID string) error {
 	gc.presencesBacking = presences
 	gc.guild.Presences = presences[:last:last]
 	if gc.presencesHasDuplicates {
-		for i, p := range presences {
-			if p != nil && p.User != nil && p.User.ID == userID {
-				gc.presences[userID] = presenceEntry{presence: p, slot: i}
-				break
-			}
-		}
+		gc.rebuildPresences(presences)
 	}
 	return nil
 }
@@ -962,12 +945,8 @@ func (gc *guildCache) updateVoiceStateLocked(s *State, update *VoiceStateUpdate)
 		states = states[:last]
 		gc.guild.VoiceStates = states
 		if gc.voiceStatesHasDuplicates {
-			for i, st := range states {
-				if st != nil && st.UserID == update.UserID {
-					index[update.UserID] = voiceStateEntry{state: st, slot: i}
-					break
-				}
-			}
+			gc.voiceStates = nil
+			gc.voiceStatesHasDuplicates = false
 		}
 		return
 	}
@@ -1030,6 +1009,19 @@ func (gc *guildCache) replaceChannelLocked(s *State, oldChannel, newChannel *Cha
 			return true
 		}
 	}
+	// Check the thread slot hint before scanning Channels when oldChannel shares
+	// the same ID (the normal case) so thread updates stay O(1).
+	tSlots := gc.ensureThreadSlots()
+	if oldChannel == nil || oldChannel.ID == newChannel.ID {
+		if i, ok := tSlots[newChannel.ID]; ok && i >= 0 && i < len(gc.guild.Threads) {
+			th := gc.guild.Threads[i]
+			if th == oldChannel || (th != nil && th.ID == newChannel.ID) {
+				threads := gc.ensureThreadsWritableLocked(s)
+				threads[i] = newChannel
+				return true
+			}
+		}
+	}
 	for i, ch := range gc.guild.Channels {
 		if ch == oldChannel || (ch != nil && ch.ID == newChannel.ID) {
 			channels := gc.ensureChannelsWritableLocked(s)
@@ -1038,8 +1030,6 @@ func (gc *guildCache) replaceChannelLocked(s *State, oldChannel, newChannel *Cha
 			return true
 		}
 	}
-
-	tSlots := gc.ensureThreadSlots()
 	if i, ok := tSlots[newChannel.ID]; ok && i >= 0 && i < len(gc.guild.Threads) {
 		th := gc.guild.Threads[i]
 		if th == oldChannel || (th != nil && th.ID == newChannel.ID) {

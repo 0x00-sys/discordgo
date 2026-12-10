@@ -865,3 +865,115 @@ func TestStateVoiceStateBeforeUpdateAfterExternalLockMutation(t *testing.T) {
 		t.Fatalf("BeforeUpdate = %+v; want chan-b", upd.BeforeUpdate)
 	}
 }
+
+func TestStateSwapRemoveAndCompactionWithMovedDuplicates(t *testing.T) {
+	state := NewState()
+	session := &Session{StateEnabled: true, State: state}
+
+	chX := &Channel{ID: "cx", GuildID: "g1", Type: ChannelTypeGuildText, Name: "x"}
+	chD1 := &Channel{ID: "cd", GuildID: "g1", Type: ChannelTypeGuildText, Name: "d1"}
+	chD2 := &Channel{ID: "cd", GuildID: "g1", Type: ChannelTypeGuildText, Name: "d2"}
+	thX := &Channel{ID: "tx", GuildID: "g1", Type: ChannelTypeGuildPublicThread, Name: "tx"}
+	thD1 := &Channel{ID: "td", GuildID: "g1", Type: ChannelTypeGuildPublicThread, Name: "td1"}
+	thD2 := &Channel{ID: "td", GuildID: "g1", Type: ChannelTypeGuildPublicThread, Name: "td2"}
+
+	if err := state.GuildAdd(&Guild{
+		ID: "g1",
+		Members: []*Member{
+			{GuildID: "g1", Nick: "x", User: &User{ID: "ux"}},
+			{GuildID: "g1", Nick: "a1", User: &User{ID: "ua"}},
+			{GuildID: "g1", Nick: "a2", User: &User{ID: "ua"}},
+		},
+		Presences: []*Presence{
+			{User: &User{ID: "ux"}, Status: StatusOffline},
+			{User: &User{ID: "ua"}, Status: StatusOnline},
+			{User: &User{ID: "ua"}, Status: StatusIdle},
+		},
+		VoiceStates: []*VoiceState{
+			{GuildID: "g1", ChannelID: "cx", UserID: "ux"},
+			{GuildID: "g1", ChannelID: "c1", UserID: "ua"},
+			{GuildID: "g1", ChannelID: "c2", UserID: "ua"},
+		},
+		Channels: []*Channel{chX, chD1, chD2},
+		Threads:  []*Channel{thX, thD1, thD2},
+	}); err != nil {
+		t.Fatalf("GuildAdd: %v", err)
+	}
+
+	// Prime channelSlot and threadSlot indices.
+	if err := state.ChannelAdd(&Channel{ID: "cx", GuildID: "g1", Type: ChannelTypeGuildText, Name: "x-primed"}); err != nil {
+		t.Fatalf("ChannelAdd prime: %v", err)
+	}
+	if err := state.ChannelAdd(&Channel{ID: "tx", GuildID: "g1", Type: ChannelTypeGuildPublicThread, Name: "tx-primed"}); err != nil {
+		t.Fatalf("ThreadAdd prime: %v", err)
+	}
+
+	// Removing ux swaps the tail duplicate of ua into slot 0.
+	if err := state.MemberRemove(&Member{GuildID: "g1", User: &User{ID: "ux"}}); err != nil {
+		t.Fatalf("MemberRemove ux: %v", err)
+	}
+	if err := state.PresenceRemove("g1", &Presence{User: &User{ID: "ux"}}); err != nil {
+		t.Fatalf("PresenceRemove ux: %v", err)
+	}
+	if err := state.OnInterface(session, &VoiceStateUpdate{
+		VoiceState: &VoiceState{GuildID: "g1", ChannelID: "", UserID: "ux"},
+	}); err != nil {
+		t.Fatalf("VoiceStateUpdate leave ux: %v", err)
+	}
+
+	// Indexed lookups must match post-State.Lock() fallback scans.
+	mIndexed, err := state.Member("g1", "ua")
+	if err != nil {
+		t.Fatalf("Member ua indexed: %v", err)
+	}
+	pIndexed, err := state.Presence("g1", "ua")
+	if err != nil {
+		t.Fatalf("Presence ua indexed: %v", err)
+	}
+	vsIndexed, err := state.VoiceState("g1", "ua")
+	if err != nil {
+		t.Fatalf("VoiceState ua indexed: %v", err)
+	}
+
+	state.Lock()
+	_ = len(state.Guilds)
+	state.Unlock()
+
+	mFallback, err := state.Member("g1", "ua")
+	if err != nil || mFallback.Nick != mIndexed.Nick {
+		t.Fatalf("Member ua mismatch: indexed=%+v fallback=%+v err=%v", mIndexed, mFallback, err)
+	}
+	pFallback, err := state.Presence("g1", "ua")
+	if err != nil || pFallback.Status != pIndexed.Status {
+		t.Fatalf("Presence ua mismatch: indexed=%+v fallback=%+v err=%v", pIndexed, pFallback, err)
+	}
+	vsFallback, err := state.VoiceState("g1", "ua")
+	if err != nil || vsFallback.ChannelID != vsIndexed.ChannelID {
+		t.Fatalf("VoiceState ua mismatch: indexed=%+v fallback=%+v err=%v", vsIndexed, vsFallback, err)
+	}
+
+	// Removing unrelated channel/thread must keep first occurrence of duplicate IDs.
+	if err := state.ChannelRemove(&Channel{ID: "cx", GuildID: "g1", Type: ChannelTypeGuildText}); err != nil {
+		t.Fatalf("ChannelRemove cx: %v", err)
+	}
+	if err := state.ChannelAdd(&Channel{ID: "cd", GuildID: "g1", Type: ChannelTypeGuildText, Name: "d-updated"}); err != nil {
+		t.Fatalf("ChannelAdd cd: %v", err)
+	}
+	if err := state.ChannelRemove(&Channel{ID: "tx", GuildID: "g1", Type: ChannelTypeGuildPublicThread}); err != nil {
+		t.Fatalf("ChannelRemove tx: %v", err)
+	}
+	if err := state.ChannelAdd(&Channel{ID: "td", GuildID: "g1", Type: ChannelTypeGuildPublicThread, Name: "td-updated"}); err != nil {
+		t.Fatalf("ChannelAdd td: %v", err)
+	}
+
+	g, err := state.Guild("g1")
+	if err != nil {
+		t.Fatalf("Guild: %v", err)
+	}
+	if len(g.Channels) != 2 || g.Channels[0].Name != "d-updated" || g.Channels[1].Name != "d2" {
+		t.Fatalf("unexpected Channels after compaction+update: [%+v, %+v]", g.Channels[0], g.Channels[1])
+	}
+	if len(g.Threads) != 2 || g.Threads[0].Name != "td-updated" || g.Threads[1].Name != "td2" {
+		t.Fatalf("unexpected Threads after compaction+update: [%+v, %+v]", g.Threads[0], g.Threads[1])
+	}
+}

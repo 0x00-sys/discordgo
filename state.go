@@ -1439,7 +1439,9 @@ func (s *State) ChannelRemove(channel *Channel) error {
 				delete(gc.threadSlot, channel.ID)
 				for i := slot; i < len(threads); i++ {
 					if t := threads[i]; t != nil {
-						gc.threadSlot[t.ID] = i
+						if cur, exists := gc.threadSlot[t.ID]; !exists || cur == i+1 {
+							gc.threadSlot[t.ID] = i
+						}
 					}
 				}
 			}
@@ -1469,7 +1471,9 @@ func (s *State) ChannelRemove(channel *Channel) error {
 				delete(gc.channelSlot, channel.ID)
 				for i := slot; i < len(channels); i++ {
 					if c := channels[i]; c != nil {
-						gc.channelSlot[c.ID] = i
+						if cur, exists := gc.channelSlot[c.ID]; !exists || cur == i+1 {
+							gc.channelSlot[c.ID] = i
+						}
 					}
 				}
 			}
