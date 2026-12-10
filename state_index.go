@@ -1,9 +1,445 @@
 package discordgo
 
 import (
+	"maps"
+	"math/bits"
 	"sync"
 	"sync/atomic"
 )
+
+const stateStripeCount = 64
+
+func stateStripeIndex(id string) int {
+	n := len(id)
+	if n == 0 {
+		return 0
+	}
+	return int((uint32(id[n-1])*31 + uint32(id[n>>1])*17 + uint32(id[0]) + uint32(n)) & (stateStripeCount - 1))
+}
+
+type guildStripe struct {
+	mu          sync.RWMutex
+	guilds      map[string]*guildCache
+	dirtyGuilds []*guildCache // guarded by mu.Lock(); flushed on State.RLock/Lock
+	_           [8]byte       // pad to 64-byte cache line
+}
+
+type memberPatch struct {
+	slot   int
+	member *Member
+}
+
+type presencePatch struct {
+	slot     int
+	presence *Presence
+}
+
+const (
+	deferSliceThreshold    = 256
+	maxPendingSlicePatches = 64
+)
+
+type membersSliceView struct {
+	base    []*Member
+	patches []memberPatch
+	ready   atomic.Pointer[[]*Member]
+}
+
+func (mv *membersSliceView) get() []*Member {
+	if p := mv.ready.Load(); p != nil {
+		return *p
+	}
+	n := len(mv.base)
+	copied := make([]*Member, n)
+	copy(copied, mv.base)
+	for _, patch := range mv.patches {
+		copied[patch.slot] = patch.member
+	}
+	res := copied[:n:n]
+	if mv.ready.CompareAndSwap(nil, &res) {
+		return res
+	}
+	if p := mv.ready.Load(); p != nil {
+		return *p
+	}
+	return res
+}
+
+type presencesSliceView struct {
+	base    []*Presence
+	patches []presencePatch
+	ready   atomic.Pointer[[]*Presence]
+}
+
+func (pv *presencesSliceView) get() []*Presence {
+	if p := pv.ready.Load(); p != nil {
+		return *p
+	}
+	n := len(pv.base)
+	copied := make([]*Presence, n)
+	copy(copied, pv.base)
+	for _, patch := range pv.patches {
+		copied[patch.slot] = patch.presence
+	}
+	res := copied[:n:n]
+	if pv.ready.CompareAndSwap(nil, &res) {
+		return res
+	}
+	if p := pv.ready.Load(); p != nil {
+		return *p
+	}
+	return res
+}
+
+// guildViewState is an immutable generation snapshot for lock-free State.Guild()
+// reads. base, members, and presences are immutable once published; each slice
+// view materializes independently so a PresenceUpdate reuses an already
+// materialized Members slice (and vice versa).
+type guildViewState struct {
+	base         *Guild
+	members      *membersSliceView
+	presences    *presencesSliceView
+	materialized atomic.Pointer[Guild]
+}
+
+func (vs *guildViewState) materialize(gc *guildCache) *Guild {
+	if vs.members == nil && vs.presences == nil {
+		vs.materialized.Store(vs.base)
+		return vs.base
+	}
+	updated := *vs.base
+	if vs.members != nil {
+		updated.Members = vs.members.get()
+	}
+	if vs.presences != nil {
+		updated.Presences = vs.presences.get()
+	}
+	g := &updated
+	if !gc.readSincePublish.Load() {
+		gc.readSincePublish.Store(true)
+	}
+	if vs.materialized.CompareAndSwap(nil, g) {
+		return g
+	}
+	if existing := vs.materialized.Load(); existing != nil {
+		return existing
+	}
+	return g
+}
+
+type chanEntry struct {
+	ch            *Channel
+	gc            *guildCache
+	everyoneDeny  int64
+	everyoneAllow int64
+	chanType      int32
+	simplePerm    bool // true when !IsThread, !obfuscated, and overwrites are at most one @everyone
+}
+
+func makeChanEntry(ch *Channel, gc *guildCache) chanEntry {
+	e := chanEntry{ch: ch, gc: gc}
+	if ch == nil || ch.IsThread() || ch.Flags&ChannelFlagObfuscated != 0 || ch.GuildID == "" {
+		return e
+	}
+	var hasEveryone bool
+	var deny, allow int64
+	for _, ow := range ch.PermissionOverwrites {
+		if ow == nil {
+			continue
+		}
+		if !hasEveryone && ow.ID == ch.GuildID && ow.Type == PermissionOverwriteTypeRole {
+			hasEveryone = true
+			deny = ow.Deny
+			allow = ow.Allow
+			continue
+		}
+		return e
+	}
+	e.everyoneDeny = deny
+	e.everyoneAllow = allow
+	e.chanType = int32(ch.Type)
+	e.simplePerm = true
+	return e
+}
+
+type chanStripe struct {
+	mu             sync.Mutex // leaf lock guarding cells and lazy snap publication
+	cells          map[string]chanEntry
+	snap           atomic.Pointer[map[string]chanEntry]
+	metaWriteEpoch uint64
+	_              [24]byte // pad to 64-byte cache line
+}
+
+var (
+	emptyGuildMap = map[string]*guildCache{}
+	emptyChanMap  = map[string]chanEntry{}
+)
+
+type rolePermEntry struct {
+	id    string
+	perms int64
+}
+
+// guildPermSnapshot is an immutable, compact copy of the guild fields needed
+// by memberPermissions so permission checks avoid chasing *Role pointers and
+// can run completely outside any lock.
+type guildPermSnapshot struct {
+	guildID       string
+	ownerID       string
+	everyonePerms int64
+	rolesSlice    []rolePermEntry
+	rolesMap      map[string]int64
+}
+
+const rolePermSliceLimit = 16
+
+func buildGuildPermSnapshot(g *Guild) *guildPermSnapshot {
+	snap := &guildPermSnapshot{
+		guildID: g.ID,
+		ownerID: g.OwnerID,
+	}
+	hasEveryone := false
+	if len(g.Roles) <= rolePermSliceLimit {
+		entries := make([]rolePermEntry, 0, len(g.Roles))
+		for _, r := range g.Roles {
+			if r == nil {
+				continue
+			}
+			if !hasEveryone && r.ID == g.ID {
+				snap.everyonePerms = r.Permissions
+				hasEveryone = true
+			}
+			merged := false
+			for i := range entries {
+				if entries[i].id == r.ID {
+					entries[i].perms |= r.Permissions
+					merged = true
+					break
+				}
+			}
+			if !merged {
+				entries = append(entries, rolePermEntry{id: r.ID, perms: r.Permissions})
+			}
+		}
+		snap.rolesSlice = entries
+		return snap
+	}
+
+	m := make(map[string]int64, len(g.Roles))
+	for _, r := range g.Roles {
+		if r == nil {
+			continue
+		}
+		if !hasEveryone && r.ID == g.ID {
+			snap.everyonePerms = r.Permissions
+			hasEveryone = true
+		}
+		m[r.ID] |= r.Permissions
+	}
+	snap.rolesMap = m
+	return snap
+}
+
+func rolePermsFromSnapshot(snap *guildPermSnapshot, roleID string) int64 {
+	if snap.rolesMap != nil {
+		return snap.rolesMap[roleID]
+	}
+	for i := range snap.rolesSlice {
+		if snap.rolesSlice[i].id == roleID {
+			return snap.rolesSlice[i].perms
+		}
+	}
+	return 0
+}
+
+func memberPermissionsFromSnapshot(snap *guildPermSnapshot, channel *Channel, userID string, roles []string) (apermissions int64) {
+	if userID == snap.ownerID {
+		return PermissionAll
+	}
+
+	apermissions = snap.everyonePerms
+	if snap.rolesMap != nil {
+		for _, roleID := range roles {
+			apermissions |= snap.rolesMap[roleID]
+		}
+	} else {
+		for _, roleID := range roles {
+			apermissions |= rolePermsFromSnapshot(snap, roleID)
+		}
+	}
+
+	if apermissions&PermissionAdministrator == PermissionAdministrator {
+		return apermissions | PermissionAll
+	}
+
+	// Single pass over channel.PermissionOverwrites accumulating @everyone,
+	// role, and member overwrites, then applying in exact Discord precedence order.
+	var (
+		hasEveryone   bool
+		everyoneDeny  int64
+		everyoneAllow int64
+		roleDenies    int64
+		roleAllows    int64
+		hasMember     bool
+		memberDeny    int64
+		memberAllow   int64
+	)
+	for _, overwrite := range channel.PermissionOverwrites {
+		if overwrite == nil {
+			continue
+		}
+		if !hasEveryone && overwrite.ID == snap.guildID {
+			hasEveryone = true
+			everyoneDeny = overwrite.Deny
+			everyoneAllow = overwrite.Allow
+		}
+		switch overwrite.Type {
+		case PermissionOverwriteTypeRole:
+			for _, roleID := range roles {
+				if roleID == overwrite.ID {
+					roleDenies |= overwrite.Deny
+					roleAllows |= overwrite.Allow
+					break
+				}
+			}
+		case PermissionOverwriteTypeMember:
+			if !hasMember && overwrite.ID == userID {
+				hasMember = true
+				memberDeny = overwrite.Deny
+				memberAllow = overwrite.Allow
+			}
+		}
+	}
+
+	if hasEveryone {
+		apermissions &= ^everyoneDeny
+		apermissions |= everyoneAllow
+	}
+	apermissions &= ^roleDenies
+	apermissions |= roleAllows
+	if hasMember {
+		apermissions &= ^memberDeny
+		apermissions |= memberAllow
+	}
+	if apermissions&PermissionAdministrator == PermissionAdministrator {
+		apermissions |= PermissionAllChannel
+	}
+	return apermissions
+}
+
+func memberPermissionsFromSnapshotInline(snap *guildPermSnapshot, channel *Channel, userID string, roleCount int8, firstRole string) (apermissions int64) {
+	if userID == snap.ownerID {
+		return PermissionAll
+	}
+
+	apermissions = snap.everyonePerms
+	if roleCount == 1 {
+		apermissions |= rolePermsFromSnapshot(snap, firstRole)
+	}
+
+	if apermissions&PermissionAdministrator == PermissionAdministrator {
+		return apermissions | PermissionAll
+	}
+
+	var (
+		hasEveryone   bool
+		everyoneDeny  int64
+		everyoneAllow int64
+		roleDenies    int64
+		roleAllows    int64
+		hasMember     bool
+		memberDeny    int64
+		memberAllow   int64
+	)
+	for _, overwrite := range channel.PermissionOverwrites {
+		if overwrite == nil {
+			continue
+		}
+		if !hasEveryone && overwrite.ID == snap.guildID {
+			hasEveryone = true
+			everyoneDeny = overwrite.Deny
+			everyoneAllow = overwrite.Allow
+		}
+		switch overwrite.Type {
+		case PermissionOverwriteTypeRole:
+			if roleCount == 1 && firstRole == overwrite.ID {
+				roleDenies |= overwrite.Deny
+				roleAllows |= overwrite.Allow
+			}
+		case PermissionOverwriteTypeMember:
+			if !hasMember && overwrite.ID == userID {
+				hasMember = true
+				memberDeny = overwrite.Deny
+				memberAllow = overwrite.Allow
+			}
+		}
+	}
+
+	if hasEveryone {
+		apermissions &= ^everyoneDeny
+		apermissions |= everyoneAllow
+	}
+	apermissions &= ^roleDenies
+	apermissions |= roleAllows
+	if hasMember {
+		apermissions &= ^memberDeny
+		apermissions |= memberAllow
+	}
+	if apermissions&PermissionAdministrator == PermissionAdministrator {
+		apermissions |= PermissionAllChannel
+	}
+	return apermissions
+}
+
+func memberPermissionsSimple(snap *guildPermSnapshot, userID string, roleCount int8, firstRole string, everyoneDeny, everyoneAllow int64) (apermissions int64) {
+	if userID == snap.ownerID {
+		return PermissionAll
+	}
+
+	apermissions = snap.everyonePerms
+	if roleCount == 1 {
+		apermissions |= rolePermsFromSnapshot(snap, firstRole)
+	}
+
+	if apermissions&PermissionAdministrator == PermissionAdministrator {
+		return apermissions | PermissionAll
+	}
+
+	apermissions &= ^everyoneDeny
+	apermissions |= everyoneAllow
+	if apermissions&PermissionAdministrator == PermissionAdministrator {
+		apermissions |= PermissionAllChannel
+	}
+	return apermissions
+}
+
+func memberPermissionsSimpleRoles(snap *guildPermSnapshot, userID string, roles []string, everyoneDeny, everyoneAllow int64) (apermissions int64) {
+	if userID == snap.ownerID {
+		return PermissionAll
+	}
+
+	apermissions = snap.everyonePerms
+	if snap.rolesMap != nil {
+		for _, roleID := range roles {
+			apermissions |= snap.rolesMap[roleID]
+		}
+	} else {
+		for _, roleID := range roles {
+			apermissions |= rolePermsFromSnapshot(snap, roleID)
+		}
+	}
+
+	if apermissions&PermissionAdministrator == PermissionAdministrator {
+		return apermissions | PermissionAll
+	}
+
+	apermissions &= ^everyoneDeny
+	apermissions |= everyoneAllow
+	if apermissions&PermissionAdministrator == PermissionAdministrator {
+		apermissions |= PermissionAllChannel
+	}
+	return apermissions
+}
 
 // guildSliceBits tracks which slice fields on Guild are privately owned by State
 // (not shared with any externally observed *Guild snapshot or caller input).
@@ -23,8 +459,28 @@ const (
 )
 
 type memberEntry struct {
-	member *Member
-	slot   int
+	member    *Member
+	firstRole string // populated when roleCount == 1 and CommunicationDisabledUntil == nil
+	slot      int32
+	roleCount int8 // 0 or 1 for inline fast path (not timed out), -1 for full fallback
+}
+
+func makeMemberEntry(member *Member, slot int) memberEntry {
+	e := memberEntry{
+		member:    member,
+		slot:      int32(slot),
+		roleCount: -1,
+	}
+	if member != nil && member.CommunicationDisabledUntil == nil {
+		switch len(member.Roles) {
+		case 0:
+			e.roleCount = 0
+		case 1:
+			e.roleCount = 1
+			e.firstRole = member.Roles[0]
+		}
+	}
+	return e
 }
 
 type presenceEntry struct {
@@ -47,15 +503,102 @@ type voiceStateEntry struct {
 	slot  int
 }
 
+// memberRemovedSentinel marks a deleted user ID inside memberReadView.delta.
+var memberRemovedSentinel = new(Member)
+
+// memberDeltaMask returns a 2-bit bloom filter mask for userID.
+func memberDeltaMask(id string) uint64 {
+	n := len(id)
+	if n == 0 {
+		return 1
+	}
+	h1 := uint32(id[n-1])*31 + uint32(id[n>>1])*17 + uint32(id[0]) + uint32(n)
+	h2 := (h1 * 2654435761) >> 26
+	return (uint64(1) << (h1 & 63)) | (uint64(1) << (h2 & 63))
+}
+
+// memberReadView provides lock-free O(1) member lookups. base is immutable once
+// published; subsequent member adds, updates, and removals are written to delta
+// by the single serialized guild writer and read lock-free by concurrent readers.
+// deltaBloom is a 64-bit bloom filter updated after delta.Store so lookups for
+// unmodified members skip the sync.Map probe entirely.
+type memberReadView struct {
+	base       map[string]memberEntry
+	deltaBloom atomic.Uint64
+	delta      sync.Map // map[string]*Member (memberRemovedSentinel = deleted)
+}
+
+func (v *memberReadView) lookupEntry(userID string) (memberEntry, bool) {
+	if bloom := v.deltaBloom.Load(); bloom != 0 {
+		mask := memberDeltaMask(userID)
+		if bloom&mask == mask {
+			if raw, ok := v.delta.Load(userID); ok {
+				m := raw.(*Member)
+				if m == memberRemovedSentinel {
+					return memberEntry{}, false
+				}
+				return makeMemberEntry(m, -1), true
+			}
+		}
+	}
+	if v.base == nil {
+		return memberEntry{}, false
+	}
+	entry, ok := v.base[userID]
+	return entry, ok
+}
+
+func (v *memberReadView) lookup(userID string) (*Member, bool) {
+	entry, ok := v.lookupEntry(userID)
+	return entry.member, ok
+}
+
+// guildPermView pairs a memberReadView with a guildPermSnapshot published from
+// the exact same guild generation so UserChannelPermissions never combines
+// membership and role definitions across a guild refresh.
+type guildPermView struct {
+	members *memberReadView
+	perms   *guildPermSnapshot
+}
+
 // guildCache stores per-guild O(1) lookup/slot indices and snapshot ownership
-// metadata. All non-atomic fields are guarded by State.RWMutex.
+// metadata. Non-atomic fields are guarded by gc.mu (Level 3); writers also hold
+// the guild's stripe lock (Level 2) and State.RWMutex.RLock or Lock (Level 1).
 type guildCache struct {
-	guild       *Guild
-	exposed     atomic.Bool // set by State.Guild(); cleared under State write lock
-	opDepth     int         // > 0 during a multi-step single-lock operation that already cloned *guild
-	ownedSlices guildSliceBits
-	ownedEpoch  uint64
-	writeEpoch  uint64
+	// Read-mostly lock-free pointers isolated on their own cache line so writer
+	// mutations to mu/published/readSincePublish never invalidate them on readers.
+	memberView atomic.Pointer[memberReadView]
+	permSnap   atomic.Pointer[guildPermSnapshot]
+	permView   atomic.Pointer[guildPermView]
+	_          [40]byte
+
+	// Hot guild snapshot + writer lock on a dedicated cache line.
+	// published is set directly by the writer when no deferred slice patches
+	// exist (1-load fast path); guildView is used when deferred patches exist.
+	mu               sync.RWMutex
+	published        atomic.Pointer[Guild]
+	guildView        atomic.Pointer[guildViewState]
+	readSincePublish atomic.Bool
+	_                [16]byte
+
+	guild                *Guild
+	stripe               *guildStripe
+	guildSlot            int    // hint for this guild's index in State.Guilds
+	slotEpoch            uint64 // externalWriteEpoch at which guildSlot ownership was last verified
+	guildSlotSynced      bool   // true when State.Guilds[guildSlot] == gc.guild
+	inDirtyList          bool   // true while queued in stripe.dirtyGuilds
+	removed              bool   // set under gc.mu.Lock() by GuildRemove / onReady
+	observedInLock       bool   // true once observeExposureLocked ran during current gc.mu.Lock()
+	republishOnEnd       bool   // true when writer should publish new *Guild on unlock
+	idleGuildWrites      uint8  // consecutive writes with no State.Guild() call before dropping published
+	opDepth              int    // > 0 during a multi-step single-lock operation that already cloned *guild
+	ownedSlices          guildSliceBits
+	ownedEpoch           uint64
+	writeEpoch           uint64
+	pendingMembers       []memberPatch
+	pendingMembersView   *membersSliceView
+	pendingPresences     []presencePatch
+	pendingPresencesView *presencesSliceView
 
 	// Backing slices retaining spare capacity while guild.Members / guild.Presences
 	// are always sliced to [:len:len] so exposed snapshots cannot see or race with
@@ -63,6 +606,7 @@ type guildCache struct {
 	membersBacking           []*Member
 	membersAppendable        bool
 	membersDirty             bool
+	membersReadOnly          bool // true while gc.members is shared as memberView.base
 	membersHasDuplicates     bool
 	presencesBacking         []*Presence
 	presencesAppendable      bool
@@ -71,13 +615,16 @@ type guildCache struct {
 	voiceStatesHasDuplicates bool
 
 	// O(1) lookup and slot-hint indices. Slot hints are always verified before use.
-	members     map[string]memberEntry
-	presences   map[string]presenceEntry
-	roles       map[string]roleEntry
-	emojis      map[string]emojiEntry
-	voiceStates map[string]voiceStateEntry
-	channelSlot map[string]int
-	threadSlot  map[string]int
+	// When membersReadOnly is true, gc.members is immutable (shared with memberView)
+	// and writer-side slot/member mutations live in deltaMembers + memberView.delta.
+	members      map[string]memberEntry
+	deltaMembers map[string]memberEntry
+	presences    map[string]presenceEntry
+	roles        map[string]roleEntry
+	emojis       map[string]emojiEntry
+	voiceStates  map[string]voiceStateEntry
+	channelSlot  map[string]int
+	threadSlot   map[string]int
 }
 
 type stateRLocker struct {
@@ -90,24 +637,93 @@ func (l stateRLocker) Unlock() { l.s.RUnlock() }
 // RLock acquires a shared read lock on State and marks any currently cached
 // guild snapshots as potentially observed by callers inspecting State.Guilds
 // directly, ensuring later mutations copy before modifying them.
-// Callers locking State directly must use State.RLock/Lock/TryRLock/TryLock/RLocker
-// rather than bypassing them via the embedded State.RWMutex field.
+// Callers locking State directly must use State.RLock/RUnlock/Lock/Unlock/
+// TryRLock/TryLock/RLocker rather than bypassing them via State.RWMutex.
 func (s *State) RLock() {
-	s.RWMutex.RLock()
-	if !s.externalReadObserved.Load() {
-		s.externalReadObserved.Store(true)
+	for {
+		if s.dirtyGuildCount.Load() != 0 {
+			s.RWMutex.Lock()
+			if s.dirtyGuildCount.Load() != 0 {
+				s.flushDirtyGuildsUnderFullLock()
+			}
+			s.RWMutex.Unlock()
+		}
+		s.RWMutex.RLock()
+		for m := s.activeStripes; m != 0; m &= m - 1 {
+			s.stripes[bits.TrailingZeros64(m)].mu.RLock()
+		}
+		if s.dirtyGuildCount.Load() == 0 {
+			if p := s.cachedUserID.Load(); p == nil || *p != s.userID() {
+				s.syncCachedUserIDLocked()
+			}
+			s.externalEpoch.Add(1)
+			return
+		}
+		for m := s.activeStripes; m != 0; {
+			i := 63 - bits.LeadingZeros64(m)
+			m &^= uint64(1) << i
+			s.stripes[i].mu.RUnlock()
+		}
+		s.RWMutex.RUnlock()
 	}
+}
+
+// RUnlock releases a shared read lock acquired via State.RLock or State.TryRLock.
+func (s *State) RUnlock() {
+	for m := s.activeStripes; m != 0; {
+		i := 63 - bits.LeadingZeros64(m)
+		m &^= uint64(1) << i
+		s.stripes[i].mu.RUnlock()
+	}
+	s.RWMutex.RUnlock()
 }
 
 // TryRLock tries to acquire a shared read lock on State and records external
 // snapshot observation if acquired.
 func (s *State) TryRLock() bool {
+	if s.dirtyGuildCount.Load() != 0 {
+		if !s.RWMutex.TryLock() {
+			return false
+		}
+		flushed := true
+		if s.dirtyGuildCount.Load() != 0 {
+			flushed = s.tryFlushDirtyGuildsUnderFullLock()
+		}
+		s.RWMutex.Unlock()
+		if !flushed {
+			return false
+		}
+	}
 	if !s.RWMutex.TryRLock() {
 		return false
 	}
-	if !s.externalReadObserved.Load() {
-		s.externalReadObserved.Store(true)
+	var acquired uint64
+	for m := s.activeStripes; m != 0; m &= m - 1 {
+		i := bits.TrailingZeros64(m)
+		if !s.stripes[i].mu.TryRLock() {
+			for a := acquired; a != 0; {
+				j := 63 - bits.LeadingZeros64(a)
+				a &^= uint64(1) << j
+				s.stripes[j].mu.RUnlock()
+			}
+			s.RWMutex.RUnlock()
+			return false
+		}
+		acquired |= uint64(1) << i
 	}
+	if s.dirtyGuildCount.Load() != 0 {
+		for a := acquired; a != 0; {
+			j := 63 - bits.LeadingZeros64(a)
+			a &^= uint64(1) << j
+			s.stripes[j].mu.RUnlock()
+		}
+		s.RWMutex.RUnlock()
+		return false
+	}
+	if p := s.cachedUserID.Load(); p == nil || *p != s.userID() {
+		s.syncCachedUserIDLocked()
+	}
+	s.externalEpoch.Add(1)
 	return true
 }
 
@@ -115,8 +731,73 @@ func (s *State) TryRLock() bool {
 // inspection or direct mutation of exported State fields.
 func (s *State) Lock() {
 	s.RWMutex.Lock()
-	s.externalReadObserved.Store(true)
-	s.externalWriteObserved.Store(true)
+	// Advance externalWriteEpoch to odd so concurrent lock-free channel
+	// rebuilds know an external write is in progress, then fence any active
+	// channel stripes before returning to the caller.
+	s.externalWriteEpoch.Add(1)
+	s.extLockedGuilds = s.extLockedGuilds[:0]
+	for m := s.activeStripes; m != 0; m &= m - 1 {
+		st := &s.stripes[bits.TrailingZeros64(m)]
+		st.mu.Lock()
+		for i := range st.dirtyGuilds {
+			st.dirtyGuilds[i] = nil
+		}
+		st.dirtyGuilds = st.dirtyGuilds[:0]
+		for _, gc := range st.guilds {
+			gc.mu.Lock()
+			gc.inDirtyList = false
+			old := gc.guild
+			if len(gc.pendingMembers) > 0 || len(gc.pendingPresences) > 0 {
+				gc.materializePendingIntoNewGuildLocked()
+			}
+			if !gc.guildSlotSynced {
+				s.replaceGuildAtSlot(gc, old, gc.guild)
+			}
+			if gc.published.Load() != nil {
+				gc.published.Store(nil)
+			}
+			if gc.guildView.Load() != nil {
+				gc.guildView.Store(nil)
+			}
+			if gc.permSnap.Load() != nil {
+				gc.permSnap.Store(nil)
+			}
+			if gc.permView.Load() != nil {
+				gc.permView.Store(nil)
+			}
+			if gc.memberView.Load() != nil {
+				gc.memberView.Store(nil)
+			}
+			s.extLockedGuilds = append(s.extLockedGuilds, gc)
+		}
+	}
+	s.dirtyGuildCount.Store(0)
+	s.fenceChanStripesLocked()
+	s.externalEpoch.Add(1)
+}
+
+// Unlock releases an exclusive write lock acquired via State.Lock or State.TryLock.
+func (s *State) Unlock() {
+	s.syncCachedUserIDLocked()
+	if s.publishedChanStripes.Load() != 0 {
+		for m := s.publishedChanStripes.Swap(0); m != 0; m &= m - 1 {
+			s.chanStripes[bits.TrailingZeros64(m)].snap.Store(nil)
+		}
+	}
+	// Advance externalWriteEpoch back to even now that external mutations are done.
+	s.externalWriteEpoch.Add(1)
+	for i := len(s.extLockedGuilds) - 1; i >= 0; i-- {
+		s.extLockedGuilds[i].observedInLock = false
+		s.extLockedGuilds[i].mu.Unlock()
+		s.extLockedGuilds[i] = nil
+	}
+	s.extLockedGuilds = s.extLockedGuilds[:0]
+	for m := s.activeStripes; m != 0; {
+		i := 63 - bits.LeadingZeros64(m)
+		m &^= uint64(1) << i
+		s.stripes[i].mu.Unlock()
+	}
+	s.RWMutex.Unlock()
 }
 
 // TryLock tries to acquire an exclusive write lock on State and records
@@ -125,9 +806,181 @@ func (s *State) TryLock() bool {
 	if !s.RWMutex.TryLock() {
 		return false
 	}
-	s.externalReadObserved.Store(true)
-	s.externalWriteObserved.Store(true)
+	var acqGuild uint64
+	s.extLockedGuilds = s.extLockedGuilds[:0]
+	for m := s.activeStripes; m != 0; m &= m - 1 {
+		i := bits.TrailingZeros64(m)
+		st := &s.stripes[i]
+		if !st.mu.TryLock() {
+			s.rollbackTryLock(acqGuild)
+			return false
+		}
+		acqGuild |= uint64(1) << i
+		for _, gc := range st.guilds {
+			if !gc.mu.TryLock() {
+				s.rollbackTryLock(acqGuild)
+				return false
+			}
+			s.extLockedGuilds = append(s.extLockedGuilds, gc)
+		}
+	}
+	var acqChan uint64
+	for m := s.activeChanStripes; m != 0; m &= m - 1 {
+		i := bits.TrailingZeros64(m)
+		if !s.chanStripes[i].mu.TryLock() {
+			for a := acqChan; a != 0; {
+				j := 63 - bits.LeadingZeros64(a)
+				a &^= uint64(1) << j
+				s.chanStripes[j].mu.Unlock()
+			}
+			s.rollbackTryLock(acqGuild)
+			return false
+		}
+		acqChan |= uint64(1) << i
+	}
+	s.externalWriteEpoch.Add(1)
+	s.publishedChanStripes.Store(0)
+	for a := acqChan; a != 0; {
+		j := 63 - bits.LeadingZeros64(a)
+		a &^= uint64(1) << j
+		s.chanStripes[j].snap.Store(nil)
+		s.chanStripes[j].mu.Unlock()
+	}
+	for m := s.activeStripes; m != 0; m &= m - 1 {
+		st := &s.stripes[bits.TrailingZeros64(m)]
+		for i := range st.dirtyGuilds {
+			st.dirtyGuilds[i] = nil
+		}
+		st.dirtyGuilds = st.dirtyGuilds[:0]
+	}
+	for _, gc := range s.extLockedGuilds {
+		gc.inDirtyList = false
+		old := gc.guild
+		if len(gc.pendingMembers) > 0 || len(gc.pendingPresences) > 0 {
+			gc.materializePendingIntoNewGuildLocked()
+		}
+		if !gc.guildSlotSynced {
+			s.replaceGuildAtSlot(gc, old, gc.guild)
+		}
+		if gc.published.Load() != nil {
+			gc.published.Store(nil)
+		}
+		if gc.guildView.Load() != nil {
+			gc.guildView.Store(nil)
+		}
+		if gc.permSnap.Load() != nil {
+			gc.permSnap.Store(nil)
+		}
+		if gc.permView.Load() != nil {
+			gc.permView.Store(nil)
+		}
+		if gc.memberView.Load() != nil {
+			gc.memberView.Store(nil)
+		}
+	}
+	s.dirtyGuildCount.Store(0)
+	s.externalEpoch.Add(1)
 	return true
+}
+
+func (s *State) fenceChanStripesLocked() {
+	s.publishedChanStripes.Store(0)
+	for m := s.activeChanStripes; m != 0; m &= m - 1 {
+		cs := &s.chanStripes[bits.TrailingZeros64(m)]
+		cs.mu.Lock()
+		cs.snap.Store(nil)
+		cs.mu.Unlock()
+	}
+}
+
+func (s *State) syncCachedUserIDLocked() {
+	id := s.userID()
+	s.cachedUserID.Store(&id)
+}
+
+func (s *State) flushDirtyGuildsUnderFullLock() {
+	for m := s.activeStripes; m != 0; m &= m - 1 {
+		st := &s.stripes[bits.TrailingZeros64(m)]
+		st.mu.Lock()
+		if len(st.dirtyGuilds) > 0 {
+			for i, gc := range st.dirtyGuilds {
+				st.dirtyGuilds[i] = nil
+				gc.mu.Lock()
+				gc.inDirtyList = false
+				if !gc.removed {
+					old := gc.guild
+					if len(gc.pendingMembers) > 0 || len(gc.pendingPresences) > 0 {
+						gc.materializePendingIntoNewGuildLocked()
+					}
+					if !gc.guildSlotSynced {
+						s.replaceGuildAtSlot(gc, old, gc.guild)
+					}
+				}
+				gc.mu.Unlock()
+			}
+			st.dirtyGuilds = st.dirtyGuilds[:0]
+		}
+		st.mu.Unlock()
+	}
+	s.dirtyGuildCount.Store(0)
+}
+
+func (s *State) tryFlushDirtyGuildsUnderFullLock() bool {
+	for m := s.activeStripes; m != 0; m &= m - 1 {
+		st := &s.stripes[bits.TrailingZeros64(m)]
+		if !st.mu.TryLock() {
+			return false
+		}
+		if len(st.dirtyGuilds) > 0 {
+			remaining := st.dirtyGuilds[:0]
+			var flushed int64
+			allFlushed := true
+			for i, gc := range st.dirtyGuilds {
+				st.dirtyGuilds[i] = nil
+				if !gc.mu.TryLock() {
+					remaining = append(remaining, gc)
+					allFlushed = false
+					continue
+				}
+				gc.inDirtyList = false
+				flushed++
+				if !gc.removed {
+					old := gc.guild
+					if len(gc.pendingMembers) > 0 || len(gc.pendingPresences) > 0 {
+						gc.materializePendingIntoNewGuildLocked()
+					}
+					if !gc.guildSlotSynced {
+						s.replaceGuildAtSlot(gc, old, gc.guild)
+					}
+				}
+				gc.mu.Unlock()
+			}
+			st.dirtyGuilds = remaining
+			if flushed > 0 {
+				s.dirtyGuildCount.Add(-flushed)
+			}
+			if !allFlushed {
+				st.mu.Unlock()
+				return false
+			}
+		}
+		st.mu.Unlock()
+	}
+	return s.dirtyGuildCount.Load() == 0
+}
+
+func (s *State) rollbackTryLock(acqGuild uint64) {
+	for i := len(s.extLockedGuilds) - 1; i >= 0; i-- {
+		s.extLockedGuilds[i].mu.Unlock()
+		s.extLockedGuilds[i] = nil
+	}
+	s.extLockedGuilds = s.extLockedGuilds[:0]
+	for a := acqGuild; a != 0; {
+		j := 63 - bits.LeadingZeros64(a)
+		a &^= uint64(1) << j
+		s.stripes[j].mu.Unlock()
+	}
+	s.RWMutex.Unlock()
 }
 
 // RLocker returns a sync.Locker that locks State for reading via State.RLock
@@ -136,20 +989,332 @@ func (s *State) RLocker() sync.Locker {
 	return stateRLocker{s: s}
 }
 
-// syncExternalEpochLocked advances external read/write observation epochs under
-// State.RWMutex.Lock().
-func (s *State) syncExternalEpochLocked() {
-	if s.externalWriteObserved.Load() {
-		s.externalWriteObserved.Store(false)
-		s.externalWriteEpoch++
-		s.externalEpoch++
-		s.externalReadObserved.Store(false)
-		return
+func (gc *guildCache) guildSlotValid(s *State) bool {
+	slot := gc.guildSlot
+	if slot < 0 || slot >= len(s.Guilds) {
+		return false
 	}
-	if s.externalReadObserved.Load() {
-		s.externalReadObserved.Store(false)
-		s.externalEpoch++
+	g := s.Guilds[slot]
+	return g == gc.guild || (g != nil && g.ID == gc.guild.ID)
+}
+
+func (s *State) lookupGuildLockFree(guildID string) (*guildCache, bool) {
+	if m := s.guildsSnap.Load(); m != nil {
+		gc, ok := (*m)[guildID]
+		return gc, ok
 	}
+	return s.lookupGuildSlow(guildID)
+}
+
+func (s *State) lookupGuildSlow(guildID string) (*guildCache, bool) {
+	s.guildsSnapMu.Lock()
+	if m := s.guildsSnap.Load(); m != nil {
+		s.guildsSnapMu.Unlock()
+		gc, ok := (*m)[guildID]
+		return gc, ok
+	}
+	if len(s.allGuilds) == 0 {
+		s.guildsSnap.Store(&emptyGuildMap)
+		s.guildsSnapMu.Unlock()
+		return nil, false
+	}
+	snap := maps.Clone(s.allGuilds)
+	s.guildsSnap.Store(&snap)
+	s.guildsSnapMu.Unlock()
+	gc, ok := snap[guildID]
+	return gc, ok
+}
+
+func (s *State) setAllGuildLocked(guildID string, gc *guildCache) {
+	s.guildsSnapMu.Lock()
+	if s.allGuilds == nil {
+		s.allGuilds = make(map[string]*guildCache)
+	}
+	s.allGuilds[guildID] = gc
+	if s.guildsSnap.Load() != nil {
+		s.guildsSnap.Store(nil)
+	}
+	s.guildsSnapMu.Unlock()
+}
+
+func (s *State) deleteAllGuildLocked(guildID string) {
+	s.guildsSnapMu.Lock()
+	delete(s.allGuilds, guildID)
+	if s.guildsSnap.Load() != nil {
+		s.guildsSnap.Store(nil)
+	}
+	s.guildsSnapMu.Unlock()
+}
+
+// lockGuildWrite acquires Level 1 (s.RWMutex.RLock) + Level 2 (stripe.mu.Lock)
+// + Level 3 (gc.mu.Lock) for guildID. If the guild's slot in State.Guilds was
+// externally reordered or removed, it upgrades to s.RWMutex.Lock() before returning.
+func (s *State) lockGuildWrite(guildID string) (gc *guildCache, st *guildStripe, fullLock bool, ok bool) {
+	st = &s.stripes[stateStripeIndex(guildID)]
+	s.RWMutex.RLock()
+	st.mu.Lock()
+	gc, ok = st.guilds[guildID]
+	if !ok {
+		st.mu.Unlock()
+		s.RWMutex.RUnlock()
+		return nil, nil, false, false
+	}
+	gc.mu.Lock()
+	if gc.slotEpoch == s.externalWriteEpoch.Load() && gc.guildSlotValid(s) {
+		return gc, st, false, true
+	}
+	gc.mu.Unlock()
+	st.mu.Unlock()
+	s.RWMutex.RUnlock()
+	s.RWMutex.Lock()
+	st.mu.Lock()
+	gc, ok = st.guilds[guildID]
+	if !ok {
+		st.mu.Unlock()
+		s.RWMutex.Unlock()
+		return nil, nil, false, false
+	}
+	gc.mu.Lock()
+	if !gc.guildSlotValid(s) {
+		for i, g := range s.Guilds {
+			if g == gc.guild || (g != nil && g.ID == gc.guild.ID) {
+				gc.guildSlot = i
+				break
+			}
+		}
+	}
+	gc.slotEpoch = s.externalWriteEpoch.Load()
+	return gc, st, true, true
+}
+
+func (gc *guildCache) unlockWrite() {
+	gc.observedInLock = false
+	if gc.republishOnEnd {
+		gc.republishOnEnd = false
+		gc.ownedSlices = 0
+		if gc.pendingMembersView == nil && gc.pendingPresencesView == nil {
+			// Store published first, then clear guildView so concurrent readers
+			// never observe both as nil during the transition.
+			gc.published.Store(gc.guild)
+			if gc.guildView.Load() != nil {
+				gc.guildView.Store(nil)
+			}
+		} else {
+			vs := &guildViewState{
+				base:      gc.guild,
+				members:   gc.pendingMembersView,
+				presences: gc.pendingPresencesView,
+			}
+			// Store guildView first, then clear published so concurrent readers
+			// fall through from published==nil directly onto the new guildView.
+			gc.guildView.Store(vs)
+			if gc.published.Load() != nil {
+				gc.published.Store(nil)
+			}
+		}
+	}
+	gc.mu.Unlock()
+}
+
+func (gc *guildCache) readGuildCold() (*Guild, error) {
+	// Cold path (first State.Guild() call, or after State.Lock() / idle drop):
+	// freeze slice ownership under gc.mu.Lock() and publish directly.
+	gc.mu.Lock()
+	if gc.removed {
+		gc.mu.Unlock()
+		return nil, ErrStateNotFound
+	}
+	if g := gc.published.Load(); g != nil {
+		gc.readSincePublish.Store(true)
+		gc.mu.Unlock()
+		return g, nil
+	}
+	if vs := gc.guildView.Load(); vs != nil {
+		gc.readSincePublish.Store(true)
+		gc.mu.Unlock()
+		if g := vs.materialized.Load(); g != nil {
+			return g, nil
+		}
+		return vs.materialize(gc), nil
+	}
+	g := gc.materializePendingIntoNewGuildLocked()
+	gc.readSincePublish.Store(true)
+	gc.published.Store(g)
+	gc.mu.Unlock()
+	return g, nil
+}
+
+func (gc *guildCache) markDirtyLocked(s *State) {
+	if !gc.inDirtyList && gc.stripe != nil {
+		gc.inDirtyList = true
+		gc.stripe.dirtyGuilds = append(gc.stripe.dirtyGuilds, gc)
+		s.dirtyGuildCount.Add(1)
+	}
+}
+
+// materializePendingIntoNewGuildLocked applies any deferred member or presence
+// patches into a freshly cloned *Guild snapshot without mutating State.Guilds.
+// Requires gc.mu.Lock().
+func (gc *guildCache) materializePendingIntoNewGuildLocked() *Guild {
+	if len(gc.pendingMembers) == 0 && len(gc.pendingPresences) == 0 {
+		gc.ownedSlices = 0
+		return gc.guild
+	}
+	updated := *gc.guild
+	if len(gc.pendingMembers) > 0 {
+		n := len(updated.Members)
+		var copied []*Member
+		if gc.pendingMembersView != nil {
+			if p := gc.pendingMembersView.ready.Load(); p != nil {
+				copied = *p
+			}
+		}
+		if copied == nil {
+			copied = make([]*Member, n)
+			copy(copied, updated.Members)
+			for _, p := range gc.pendingMembers {
+				copied[p.slot] = p.member
+			}
+		}
+		gc.pendingMembers = nil
+		gc.pendingMembersView = nil
+		updated.Members = copied[:n:n]
+		gc.membersBacking = copied
+		gc.membersAppendable = true
+	}
+	if len(gc.pendingPresences) > 0 {
+		n := len(updated.Presences)
+		var copied []*Presence
+		if gc.pendingPresencesView != nil {
+			if p := gc.pendingPresencesView.ready.Load(); p != nil {
+				copied = *p
+			}
+		}
+		if copied == nil {
+			copied = make([]*Presence, n)
+			copy(copied, updated.Presences)
+			for _, p := range gc.pendingPresences {
+				copied[p.slot] = p.presence
+			}
+		}
+		gc.pendingPresences = nil
+		gc.pendingPresencesView = nil
+		updated.Presences = copied[:n:n]
+		gc.presencesBacking = copied
+		gc.presencesAppendable = true
+	}
+	gc.guild = &updated
+	gc.ownedSlices = 0
+	gc.guildSlotSynced = false
+	return gc.guild
+}
+
+func (s *State) unlockGuildWrite(gc *guildCache, st *guildStripe, fullLock bool) {
+	gc.unlockWrite()
+	st.mu.Unlock()
+	if fullLock {
+		s.RWMutex.Unlock()
+	} else {
+		s.RWMutex.RUnlock()
+	}
+}
+
+// setChannelLocked stores ch in channelMap and its lock-free channel stripe.
+// Requires s.RWMutex.Lock().
+func (s *State) setChannelLocked(ch *Channel, gc *guildCache) {
+	if s.channelMap == nil {
+		s.channelMap = make(map[string]*Channel)
+	}
+	s.channelMap[ch.ID] = ch
+	idx := stateStripeIndex(ch.ID)
+	cs := &s.chanStripes[idx]
+	cs.mu.Lock()
+	if cs.cells == nil {
+		cs.cells = make(map[string]chanEntry)
+	}
+	cs.cells[ch.ID] = makeChanEntry(ch, gc)
+	if cs.snap.Load() != nil {
+		cs.snap.Store(nil)
+	}
+	cs.mu.Unlock()
+	s.activeChanStripes |= uint64(1) << idx
+}
+
+// deleteChannelLocked removes channelID from channelMap and its channel stripe.
+// Requires s.RWMutex.Lock().
+func (s *State) deleteChannelLocked(channelID string) {
+	delete(s.channelMap, channelID)
+	idx := stateStripeIndex(channelID)
+	cs := &s.chanStripes[idx]
+	cs.mu.Lock()
+	if _, ok := cs.cells[channelID]; ok {
+		delete(cs.cells, channelID)
+		if cs.snap.Load() != nil {
+			cs.snap.Store(nil)
+		}
+		if len(cs.cells) == 0 {
+			s.activeChanStripes &^= uint64(1) << idx
+		}
+	}
+	cs.mu.Unlock()
+}
+
+func (cs *chanStripe) lookupSlow(s *State, idx int, channelID string) (chanEntry, bool) {
+	cs.mu.Lock()
+	if m := cs.snap.Load(); m != nil {
+		cs.mu.Unlock()
+		e, ok := (*m)[channelID]
+		return e, ok
+	}
+	writeEpoch := s.externalWriteEpoch.Load()
+	if writeEpoch&1 != 0 {
+		// External State.Lock() is currently in progress: do not read
+		// potentially mutated channel fields or publish a cached snapshot.
+		e, ok := cs.cells[channelID]
+		cs.mu.Unlock()
+		if !ok {
+			return chanEntry{}, false
+		}
+		return chanEntry{ch: e.ch, gc: e.gc}, true
+	}
+	if len(cs.cells) == 0 {
+		cs.metaWriteEpoch = writeEpoch
+		cs.snap.Store(&emptyChanMap)
+		cs.mu.Unlock()
+		return chanEntry{}, false
+	}
+	if cs.metaWriteEpoch != writeEpoch {
+		for id, e := range cs.cells {
+			cs.cells[id] = makeChanEntry(e.ch, e.gc)
+		}
+		cs.metaWriteEpoch = writeEpoch
+	}
+	snap := maps.Clone(cs.cells)
+	if s.externalWriteEpoch.Load() == writeEpoch {
+		cs.snap.Store(&snap)
+		mask := uint64(1) << idx
+		if s.publishedChanStripes.Load()&mask == 0 {
+			s.publishedChanStripes.Or(mask)
+		}
+	}
+	cs.mu.Unlock()
+	e, ok := snap[channelID]
+	return e, ok
+}
+
+func (s *State) lookupChanEntry(channelID string) (chanEntry, bool) {
+	idx := stateStripeIndex(channelID)
+	cs := &s.chanStripes[idx]
+	if m := cs.snap.Load(); m != nil {
+		e, ok := (*m)[channelID]
+		return e, ok
+	}
+	return cs.lookupSlow(s, idx, channelID)
+}
+
+func (s *State) lookupChannel(channelID string) (*Channel, bool) {
+	entry, ok := s.lookupChanEntry(channelID)
+	return entry.ch, ok && entry.ch != nil
 }
 
 func nextOwnedSliceCap(needed int) int {
@@ -166,11 +1331,15 @@ func nextOwnedSliceCap(needed int) int {
 	return needed + extra
 }
 
-func newGuildCache(guild *Guild, trackMembers, trackPresences bool, epoch, writeEpoch uint64) *guildCache {
+func newGuildCache(guild *Guild, stripe *guildStripe, slot int, trackMembers, trackPresences bool, epoch, writeEpoch uint64) *guildCache {
 	gc := &guildCache{
-		guild:      guild,
-		ownedEpoch: epoch,
-		writeEpoch: writeEpoch,
+		guild:           guild,
+		stripe:          stripe,
+		guildSlot:       slot,
+		slotEpoch:       writeEpoch,
+		guildSlotSynced: true,
+		ownedEpoch:      epoch,
+		writeEpoch:      writeEpoch,
 	}
 	if trackMembers {
 		gc.rebuildMembers(guild.Members)
@@ -189,15 +1358,161 @@ func (gc *guildCache) rebuildMembers(list []*Member) {
 			continue
 		}
 		if prev, exists := members[m.User.ID]; exists {
-			members[m.User.ID] = memberEntry{member: m, slot: prev.slot}
+			members[m.User.ID] = makeMemberEntry(m, int(prev.slot))
 			hasDup = true
 		} else {
-			members[m.User.ID] = memberEntry{member: m, slot: i}
+			members[m.User.ID] = makeMemberEntry(m, i)
 		}
 	}
 	gc.members = members
+	gc.deltaMembers = nil
+	gc.membersReadOnly = false
 	gc.membersDirty = false
 	gc.membersHasDuplicates = hasDup
+	if gc.memberView.Load() != nil {
+		gc.membersReadOnly = true
+		v := &memberReadView{base: members}
+		gc.memberView.Store(v)
+		if gc.permView.Load() != nil {
+			if permSnap := gc.permSnap.Load(); permSnap != nil {
+				gc.permView.Store(&guildPermView{members: v, perms: permSnap})
+			} else {
+				gc.permView.Store(nil)
+			}
+		}
+	}
+}
+
+func (gc *guildCache) publishMemberViewLocked(s *State) *memberReadView {
+	writeEpoch := s.externalWriteEpoch.Load()
+	if gc.writeEpoch != writeEpoch {
+		gc.writeEpoch = writeEpoch
+		gc.ownedEpoch = s.externalEpoch.Load()
+		gc.ownedSlices = 0
+		gc.pendingMembers = nil
+		gc.pendingMembersView = nil
+		gc.pendingPresences = nil
+		gc.pendingPresencesView = nil
+		gc.membersBacking = nil
+		gc.membersAppendable = false
+		gc.presencesBacking = nil
+		gc.presencesAppendable = false
+		if s.TrackPresences || gc.presences != nil {
+			gc.presencesDirty = true
+		}
+		gc.roles = nil
+		gc.emojis = nil
+		gc.voiceStates = nil
+		gc.channelSlot = nil
+		gc.threadSlot = nil
+		gc.permSnap.Store(nil)
+		gc.permView.Store(nil)
+		gc.rebuildMembers(gc.guild.Members)
+	} else if gc.membersDirty {
+		// Only rebuild members when the write epoch already matches so an
+		// already-rebuilt presence index (and any deferred presence patches)
+		// stays intact.
+		if len(gc.pendingMembers) > 0 {
+			gc.materializePendingIntoNewGuildLocked()
+		}
+		gc.rebuildMembers(gc.guild.Members)
+	}
+	if v := gc.memberView.Load(); v != nil {
+		return v
+	}
+	if gc.members == nil && len(gc.guild.Members) > 0 {
+		gc.rebuildMembers(gc.guild.Members)
+	}
+	gc.membersReadOnly = true
+	v := &memberReadView{base: gc.members}
+	gc.memberView.Store(v)
+	return v
+}
+
+func (gc *guildCache) publishPermViewLocked(s *State) *guildPermView {
+	writeEpoch := s.externalWriteEpoch.Load()
+	if pv := gc.permView.Load(); pv != nil && gc.writeEpoch == writeEpoch && !gc.membersDirty {
+		return pv
+	}
+	v := gc.publishMemberViewLocked(s)
+	permSnap := gc.permSnap.Load()
+	if permSnap == nil {
+		permSnap = buildGuildPermSnapshot(gc.guild)
+		gc.permSnap.Store(permSnap)
+	}
+	pv := &guildPermView{members: v, perms: permSnap}
+	gc.permView.Store(pv)
+	return pv
+}
+
+func (gc *guildCache) ensureMembersIndexLocked() bool {
+	if gc.membersDirty {
+		gc.rebuildMembers(gc.guild.Members)
+	}
+	return gc.members != nil
+}
+
+func (gc *guildCache) getMemberLocked(userID string) (memberEntry, bool) {
+	if gc.membersDirty {
+		gc.rebuildMembers(gc.guild.Members)
+	}
+	if gc.membersReadOnly && gc.deltaMembers != nil {
+		if entry, ok := gc.deltaMembers[userID]; ok {
+			if entry.member == nil {
+				return memberEntry{}, false
+			}
+			return entry, true
+		}
+	}
+	if gc.members == nil {
+		return memberEntry{}, false
+	}
+	entry, ok := gc.members[userID]
+	return entry, ok
+}
+
+func (gc *guildCache) setMemberEntryLocked(userID string, entry memberEntry, publishDelta bool) {
+	if !gc.membersReadOnly {
+		gc.members[userID] = entry
+		return
+	}
+	if gc.deltaMembers == nil {
+		gc.deltaMembers = make(map[string]memberEntry, 16)
+	}
+	gc.deltaMembers[userID] = entry
+	if publishDelta {
+		if v := gc.memberView.Load(); v != nil {
+			v.delta.Store(userID, entry.member)
+			mask := memberDeltaMask(userID)
+			if v.deltaBloom.Load()&mask != mask {
+				v.deltaBloom.Or(mask)
+			}
+		}
+	}
+	if len(gc.deltaMembers) >= 1024 && len(gc.deltaMembers) >= len(gc.guild.Members) {
+		if len(gc.pendingMembers) > 0 {
+			gc.materializePendingIntoNewGuildLocked()
+		}
+		gc.rebuildMembers(gc.guild.Members)
+	}
+}
+
+func (gc *guildCache) deleteMemberEntryLocked(userID string) {
+	if !gc.membersReadOnly {
+		delete(gc.members, userID)
+		return
+	}
+	if gc.deltaMembers == nil {
+		gc.deltaMembers = make(map[string]memberEntry, 16)
+	}
+	gc.deltaMembers[userID] = memberEntry{member: nil, slot: -1}
+	if v := gc.memberView.Load(); v != nil {
+		v.delta.Store(userID, memberRemovedSentinel)
+		mask := memberDeltaMask(userID)
+		if v.deltaBloom.Load()&mask != mask {
+			v.deltaBloom.Or(mask)
+		}
+	}
 }
 
 func (gc *guildCache) rebuildPresences(list []*Presence) {
@@ -224,13 +1539,6 @@ func (gc *guildCache) rebuildPresences(list []*Presence) {
 	gc.presencesHasDuplicates = hasDup
 }
 
-func (gc *guildCache) ensureMembersIndexLocked() map[string]memberEntry {
-	if gc.membersDirty {
-		gc.rebuildMembers(gc.guild.Members)
-	}
-	return gc.members
-}
-
 func (gc *guildCache) ensurePresencesIndexLocked() map[string]presenceEntry {
 	if gc.presencesDirty || (gc.presences == nil && len(gc.guild.Presences) > 0) {
 		gc.rebuildPresences(gc.guild.Presences)
@@ -239,7 +1547,15 @@ func (gc *guildCache) ensurePresencesIndexLocked() map[string]presenceEntry {
 }
 
 func (gc *guildCache) lookupMemberRLocked(s *State, userID string) (*Member, bool) {
-	if gc.members != nil && !gc.membersDirty && !s.externalWriteObserved.Load() && gc.writeEpoch == s.externalWriteEpoch {
+	if gc.members != nil && !gc.membersDirty && gc.writeEpoch == s.externalWriteEpoch.Load() {
+		if gc.membersReadOnly && gc.deltaMembers != nil {
+			if entry, ok := gc.deltaMembers[userID]; ok {
+				if entry.member == nil {
+					return nil, false
+				}
+				return entry.member, true
+			}
+		}
 		entry, ok := gc.members[userID]
 		return entry.member, ok
 	}
@@ -343,16 +1659,39 @@ func (gc *guildCache) ensureThreadSlots() map[string]int {
 
 // observeExposureLocked reconciles guild/slice ownership against any
 // State.Guild() or external State.RLock()/State.Lock() calls since the last
-// mutation. Must be called under State.RWMutex.Lock().
+// mutation. Must be called under gc.mu.Lock() and the guild's stripe lock.
 func (gc *guildCache) observeExposureLocked(s *State) {
-	s.syncExternalEpochLocked()
-	if gc.writeEpoch != s.externalWriteEpoch {
-		gc.writeEpoch = s.externalWriteEpoch
-		gc.ownedEpoch = s.externalEpoch
-		if gc.exposed.Load() {
-			gc.exposed.Store(false)
+	if gc.observedInLock {
+		return
+	}
+	gc.observedInLock = true
+	writeEpoch := s.externalWriteEpoch.Load()
+	readEpoch := s.externalEpoch.Load()
+	if gc.writeEpoch != writeEpoch {
+		gc.writeEpoch = writeEpoch
+		gc.ownedEpoch = readEpoch
+		if gc.published.Load() != nil {
+			gc.published.Store(nil)
 		}
+		if gc.guildView.Load() != nil {
+			gc.guildView.Store(nil)
+		}
+		if gc.permSnap.Load() != nil {
+			gc.permSnap.Store(nil)
+		}
+		if gc.permView.Load() != nil {
+			gc.permView.Store(nil)
+		}
+		if gc.memberView.Load() != nil {
+			gc.memberView.Store(nil)
+		}
+		gc.republishOnEnd = false
+		gc.idleGuildWrites = 0
 		gc.ownedSlices = 0
+		gc.pendingMembers = nil
+		gc.pendingMembersView = nil
+		gc.pendingPresences = nil
+		gc.pendingPresencesView = nil
 		gc.membersBacking = nil
 		gc.membersAppendable = false
 		gc.presencesBacking = nil
@@ -370,13 +1709,27 @@ func (gc *guildCache) observeExposureLocked(s *State) {
 		gc.threadSlot = nil
 		return
 	}
-	if gc.exposed.Load() {
-		gc.exposed.Store(false)
+	if gc.published.Load() != nil || gc.guildView.Load() != nil {
 		gc.ownedSlices = 0
-		gc.ownedEpoch = s.externalEpoch
-	} else if gc.ownedEpoch != s.externalEpoch {
+		gc.ownedEpoch = readEpoch
+		if gc.readSincePublish.Load() {
+			gc.readSincePublish.Store(false)
+			gc.idleGuildWrites = 0
+			gc.republishOnEnd = true
+		} else if gc.idleGuildWrites < 64 {
+			gc.idleGuildWrites++
+			gc.republishOnEnd = true
+		} else {
+			// 64 consecutive writes with no State.Guild() calls: drop the
+			// published snapshot so idle guilds reclaim ownedSlices.
+			gc.published.Store(nil)
+			gc.guildView.Store(nil)
+			gc.republishOnEnd = false
+			gc.idleGuildWrites = 0
+		}
+	} else if gc.ownedEpoch != readEpoch {
 		gc.ownedSlices = 0
-		gc.ownedEpoch = s.externalEpoch
+		gc.ownedEpoch = readEpoch
 	}
 }
 
@@ -393,7 +1746,7 @@ func (gc *guildCache) endOpLocked() {
 }
 
 // ensureGuildWritableLocked returns a fresh *Guild header published via
-// replaceGuild, or the already-cloned header when inside an active multi-step
+// replaceGuildAtSlot, or the already-cloned header when inside an active multi-step
 // single-lock operation.
 func (gc *guildCache) ensureGuildWritableLocked(s *State) *Guild {
 	if gc.opDepth > 0 {
@@ -403,13 +1756,13 @@ func (gc *guildCache) ensureGuildWritableLocked(s *State) *Guild {
 	old := gc.guild
 	updated := *old
 	gc.guild = &updated
-	s.replaceGuild(old, gc.guild)
+	s.replaceGuildAtSlot(gc, old, gc.guild)
 	return gc.guild
 }
 
 func (gc *guildCache) ensureMembersWritableLocked(s *State, minCap int) []*Member {
 	g := gc.ensureGuildWritableLocked(s)
-	if gc.ownedSlices&sliceOwnedMembers != 0 && cap(gc.membersBacking) >= minCap {
+	if gc.ownedSlices&sliceOwnedMembers != 0 && len(gc.pendingMembers) == 0 && cap(gc.membersBacking) >= minCap {
 		return gc.membersBacking
 	}
 	n := len(g.Members)
@@ -417,11 +1770,18 @@ func (gc *guildCache) ensureMembersWritableLocked(s *State, minCap int) []*Membe
 	if targetCap < n {
 		targetCap = n
 	}
-	if targetCap > 0 {
+	if targetCap > n {
 		targetCap = nextOwnedSliceCap(targetCap)
 	}
 	backing := make([]*Member, n, targetCap)
 	copy(backing, g.Members)
+	if len(gc.pendingMembers) > 0 {
+		for _, p := range gc.pendingMembers {
+			backing[p.slot] = p.member
+		}
+		gc.pendingMembers = nil
+		gc.pendingMembersView = nil
+	}
 	gc.membersBacking = backing
 	gc.membersAppendable = true
 	gc.ownedSlices |= sliceOwnedMembers
@@ -431,7 +1791,7 @@ func (gc *guildCache) ensureMembersWritableLocked(s *State, minCap int) []*Membe
 
 func (gc *guildCache) ensurePresencesWritableLocked(s *State, minCap int) []*Presence {
 	g := gc.ensureGuildWritableLocked(s)
-	if gc.ownedSlices&sliceOwnedPresences != 0 && cap(gc.presencesBacking) >= minCap {
+	if gc.ownedSlices&sliceOwnedPresences != 0 && len(gc.pendingPresences) == 0 && cap(gc.presencesBacking) >= minCap {
 		return gc.presencesBacking
 	}
 	n := len(g.Presences)
@@ -439,11 +1799,18 @@ func (gc *guildCache) ensurePresencesWritableLocked(s *State, minCap int) []*Pre
 	if targetCap < n {
 		targetCap = n
 	}
-	if targetCap > 0 {
+	if targetCap > n {
 		targetCap = nextOwnedSliceCap(targetCap)
 	}
 	backing := make([]*Presence, n, targetCap)
 	copy(backing, g.Presences)
+	if len(gc.pendingPresences) > 0 {
+		for _, p := range gc.pendingPresences {
+			backing[p.slot] = p.presence
+		}
+		gc.pendingPresences = nil
+		gc.pendingPresencesView = nil
+	}
 	gc.presencesBacking = backing
 	gc.presencesAppendable = true
 	gc.ownedSlices |= sliceOwnedPresences
@@ -457,20 +1824,27 @@ func (gc *guildCache) ensurePresencesWritableLocked(s *State, minCap int) []*Pre
 func (gc *guildCache) appendMemberLocked(s *State, member *Member) {
 	g := gc.ensureGuildWritableLocked(s)
 	n := len(g.Members)
-	if gc.membersAppendable && len(gc.membersBacking) == n && cap(gc.membersBacking) > n {
+	if len(gc.pendingMembers) == 0 && gc.membersAppendable && len(gc.membersBacking) == n && cap(gc.membersBacking) > n {
 		gc.membersBacking = append(gc.membersBacking, member)
 		g.Members = gc.membersBacking[: n+1 : n+1]
-		gc.members[member.User.ID] = memberEntry{member: member, slot: n}
+		gc.setMemberEntryLocked(member.User.ID, makeMemberEntry(member, n), true)
 		return
 	}
 	backing := make([]*Member, n+1, nextOwnedSliceCap(n+1))
 	copy(backing, g.Members)
+	if len(gc.pendingMembers) > 0 {
+		for _, p := range gc.pendingMembers {
+			backing[p.slot] = p.member
+		}
+		gc.pendingMembers = nil
+		gc.pendingMembersView = nil
+	}
 	backing[n] = member
 	gc.membersBacking = backing
 	gc.membersAppendable = true
 	gc.ownedSlices |= sliceOwnedMembers
 	g.Members = backing[: n+1 : n+1]
-	gc.members[member.User.ID] = memberEntry{member: member, slot: n}
+	gc.setMemberEntryLocked(member.User.ID, makeMemberEntry(member, n), true)
 }
 
 func (gc *guildCache) appendPresenceLocked(s *State, presence *Presence) {
@@ -479,7 +1853,7 @@ func (gc *guildCache) appendPresenceLocked(s *State, presence *Presence) {
 		gc.presences = make(map[string]presenceEntry, 8)
 	}
 	n := len(g.Presences)
-	if gc.presencesAppendable && len(gc.presencesBacking) == n && cap(gc.presencesBacking) > n {
+	if len(gc.pendingPresences) == 0 && gc.presencesAppendable && len(gc.presencesBacking) == n && cap(gc.presencesBacking) > n {
 		gc.presencesBacking = append(gc.presencesBacking, presence)
 		g.Presences = gc.presencesBacking[: n+1 : n+1]
 		gc.presences[presence.User.ID] = presenceEntry{presence: presence, slot: n}
@@ -487,6 +1861,13 @@ func (gc *guildCache) appendPresenceLocked(s *State, presence *Presence) {
 	}
 	backing := make([]*Presence, n+1, nextOwnedSliceCap(n+1))
 	copy(backing, g.Presences)
+	if len(gc.pendingPresences) > 0 {
+		for _, p := range gc.pendingPresences {
+			backing[p.slot] = p.presence
+		}
+		gc.pendingPresences = nil
+		gc.pendingPresencesView = nil
+	}
 	backing[n] = presence
 	gc.presencesBacking = backing
 	gc.presencesAppendable = true
@@ -499,12 +1880,11 @@ func (gc *guildCache) addOrUpdateMemberLocked(s *State, member *Member) error {
 	if gc.opDepth == 0 {
 		gc.observeExposureLocked(s)
 	}
-	membersIndex := gc.ensureMembersIndexLocked()
-	if membersIndex == nil {
+	if !gc.ensureMembersIndexLocked() {
 		return ErrStateNotFound
 	}
 	id := member.User.ID
-	entry, ok := membersIndex[id]
+	entry, ok := gc.getMemberLocked(id)
 	if !ok {
 		gc.appendMemberLocked(s, member)
 		return nil
@@ -514,11 +1894,32 @@ func (gc *guildCache) addOrUpdateMemberLocked(s *State, member *Member) error {
 		member.JoinedAt = entry.member.JoinedAt
 	}
 
+	// For guilds with >= deferSliceThreshold members whose Members slice is
+	// shared with an exposed snapshot, defer the slice copy until State.Guild()
+	// or State.RLock() reads it (or pending patches reach maxPendingSlicePatches).
+	if gc.ownedSlices&sliceOwnedMembers == 0 && len(gc.guild.Members) >= deferSliceThreshold && len(gc.pendingMembers) < maxPendingSlicePatches {
+		slot := int(entry.slot)
+		if slot >= 0 && slot < len(gc.guild.Members) && memberSlotMatches(gc.guild.Members[slot], entry.member, id) {
+			if gc.pendingMembers == nil {
+				gc.pendingMembers = make([]memberPatch, 0, maxPendingSlicePatches)
+			}
+			gc.pendingMembers = append(gc.pendingMembers, memberPatch{slot: slot, member: member})
+			mLen := len(gc.pendingMembers)
+			gc.pendingMembersView = &membersSliceView{
+				base:    gc.guild.Members,
+				patches: gc.pendingMembers[:mLen:mLen],
+			}
+			gc.setMemberEntryLocked(id, makeMemberEntry(member, slot), true)
+			gc.markDirtyLocked(s)
+			return nil
+		}
+	}
+
 	members := gc.ensureMembersWritableLocked(s, len(gc.guild.Members))
-	slot := entry.slot
+	slot := int(entry.slot)
 	if slot >= 0 && slot < len(members) && memberSlotMatches(members[slot], entry.member, id) {
 		members[slot] = member
-		gc.members[id] = memberEntry{member: member, slot: slot}
+		gc.setMemberEntryLocked(id, makeMemberEntry(member, slot), true)
 		return nil
 	}
 
@@ -526,7 +1927,7 @@ func (gc *guildCache) addOrUpdateMemberLocked(s *State, member *Member) error {
 	for i, m := range members {
 		if memberSlotMatches(m, entry.member, id) {
 			members[i] = member
-			gc.members[id] = memberEntry{member: member, slot: i}
+			gc.setMemberEntryLocked(id, makeMemberEntry(member, i), true)
 			return nil
 		}
 	}
@@ -540,22 +1941,22 @@ func (gc *guildCache) removeMemberLocked(s *State, userID string) (*Member, erro
 	if gc.opDepth == 0 {
 		gc.observeExposureLocked(s)
 	}
-	membersIndex := gc.ensureMembersIndexLocked()
-	if membersIndex == nil {
+	if !gc.ensureMembersIndexLocked() {
 		return nil, ErrStateNotFound
 	}
-	entry, ok := membersIndex[userID]
+	entry, ok := gc.getMemberLocked(userID)
 	if !ok {
 		return nil, ErrStateNotFound
 	}
-	delete(gc.members, userID)
+	gc.deleteMemberEntryLocked(userID)
 
 	members := gc.ensureMembersWritableLocked(s, len(gc.guild.Members))
 	slot := -1
-	if entry.slot >= 0 && entry.slot < len(members) {
-		m := members[entry.slot]
+	entrySlot := int(entry.slot)
+	if entrySlot >= 0 && entrySlot < len(members) {
+		m := members[entrySlot]
 		if m != nil && m.User != nil && m.User.ID == userID {
-			slot = entry.slot
+			slot = entrySlot
 		}
 	}
 	if slot < 0 {
@@ -575,9 +1976,11 @@ func (gc *guildCache) removeMemberLocked(s *State, userID string) (*Member, erro
 		moved := members[last]
 		members[slot] = moved
 		if moved != nil && moved.User != nil {
-			if cur, exists := gc.members[moved.User.ID]; exists && cur.member == moved {
-				cur.slot = slot
-				gc.members[moved.User.ID] = cur
+			if cur, exists := gc.getMemberLocked(moved.User.ID); exists && cur.member == moved {
+				cur.slot = int32(slot)
+				// Only the slice slot moved; the *Member pointer did not change,
+				// so readers' lock-free delta does not need an update.
+				gc.setMemberEntryLocked(moved.User.ID, cur, false)
 			}
 		}
 	}
@@ -585,7 +1988,7 @@ func (gc *guildCache) removeMemberLocked(s *State, userID string) (*Member, erro
 	members = members[:last]
 	gc.membersBacking = members
 	gc.guild.Members = members[:last:last]
-	if gc.membersHasDuplicates {
+	if gc.membersHasDuplicates || (gc.membersReadOnly && ((len(members) == 0 && len(gc.members) > 0) || (len(gc.deltaMembers) >= 1024 && len(gc.deltaMembers) >= len(members)))) {
 		gc.rebuildMembers(members)
 	}
 	return entry.member, nil
@@ -607,6 +2010,24 @@ func (gc *guildCache) addOrUpdatePresenceLocked(s *State, presence *Presence) er
 	}
 
 	merged := mergePresence(entry.presence, presence)
+	if gc.ownedSlices&sliceOwnedPresences == 0 && len(gc.guild.Presences) >= deferSliceThreshold && len(gc.pendingPresences) < maxPendingSlicePatches {
+		slot := entry.slot
+		if slot >= 0 && slot < len(gc.guild.Presences) && gc.guild.Presences[slot] != nil && gc.guild.Presences[slot].User != nil && gc.guild.Presences[slot].User.ID == id {
+			if gc.pendingPresences == nil {
+				gc.pendingPresences = make([]presencePatch, 0, maxPendingSlicePatches)
+			}
+			gc.pendingPresences = append(gc.pendingPresences, presencePatch{slot: slot, presence: merged})
+			pLen := len(gc.pendingPresences)
+			gc.pendingPresencesView = &presencesSliceView{
+				base:    gc.guild.Presences,
+				patches: gc.pendingPresences[:pLen:pLen],
+			}
+			gc.presences[id] = presenceEntry{presence: merged, slot: slot}
+			gc.markDirtyLocked(s)
+			return nil
+		}
+	}
+
 	presences := gc.ensurePresencesWritableLocked(s, len(gc.guild.Presences))
 	slot := entry.slot
 	if slot >= 0 && slot < len(presences) && presences[slot] != nil && presences[slot].User != nil && presences[slot].User.ID == id {
@@ -683,7 +2104,7 @@ func (gc *guildCache) addMembersChunkLocked(s *State, guildID string, chunk []*M
 	if gc.opDepth == 0 {
 		gc.observeExposureLocked(s)
 	}
-	if gc.ensureMembersIndexLocked() == nil {
+	if !gc.ensureMembersIndexLocked() {
 		return ErrStateNotFound
 	}
 	if len(chunk) == 0 {
@@ -697,14 +2118,14 @@ func (gc *guildCache) addMembersChunkLocked(s *State, guildID string, chunk []*M
 	hasExisting := false
 	newCount := 0
 	for _, m := range chunk {
-		if _, ok := gc.members[m.User.ID]; ok {
+		if _, ok := gc.getMemberLocked(m.User.ID); ok {
 			hasExisting = true
 		} else {
 			newCount++
 		}
 	}
 	needed := len(g.Members) + newCount
-	if hasExisting {
+	if hasExisting || len(gc.pendingMembers) > 0 {
 		gc.ensureMembersWritableLocked(s, needed)
 	} else if !gc.membersAppendable || len(gc.membersBacking) != len(g.Members) || cap(gc.membersBacking) < needed {
 		backing := make([]*Member, len(g.Members), nextOwnedSliceCap(needed))
@@ -748,7 +2169,7 @@ func (gc *guildCache) addPresencesChunkLocked(s *State, chunk []*Presence) (err 
 		}
 	}
 	needed := len(g.Presences) + newCount
-	if hasExisting {
+	if hasExisting || len(gc.pendingPresences) > 0 {
 		gc.ensurePresencesWritableLocked(s, needed)
 	} else if newCount > 0 && (!gc.presencesAppendable || len(gc.presencesBacking) != len(g.Presences) || cap(gc.presencesBacking) < needed) {
 		backing := make([]*Presence, len(g.Presences), nextOwnedSliceCap(needed))
@@ -787,6 +2208,12 @@ func (gc *guildCache) addOrUpdateRoleLocked(s *State, role *Role) {
 	role = &roleCopy
 	index := gc.ensureRolesIndex()
 	roles := gc.ensureRolesWritableLocked(s)
+	if gc.permSnap.Load() != nil {
+		gc.permSnap.Store(nil)
+	}
+	if gc.permView.Load() != nil {
+		gc.permView.Store(nil)
+	}
 	if entry, ok := index[role.ID]; ok {
 		if entry.slot >= 0 && entry.slot < len(roles) && roles[entry.slot] != nil && roles[entry.slot].ID == role.ID {
 			roles[entry.slot] = role
@@ -831,6 +2258,12 @@ func (gc *guildCache) removeRoleLocked(s *State, roleID string) error {
 	if slot < 0 {
 		delete(index, roleID)
 		return ErrStateNotFound
+	}
+	if gc.permSnap.Load() != nil {
+		gc.permSnap.Store(nil)
+	}
+	if gc.permView.Load() != nil {
+		gc.permView.Store(nil)
 	}
 	delete(index, roleID)
 	copy(roles[slot:], roles[slot+1:])
