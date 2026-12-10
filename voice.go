@@ -37,18 +37,22 @@ type VoiceConnection struct {
 	lifecycleMu sync.Mutex
 	opening     *voiceOpenAttempt
 
-	Debug          bool // If true, print extra logging -- DEPRECATED
-	LogLevel       int
-	Ready          bool // If true, voice is ready to send/receive audio
-	UserID         string
-	GuildID        string
-	ChannelID      string
-	deaf           bool
-	mute           bool
-	speaking       bool
-	reconnecting   bool // If true, voice connection is trying to reconnect
-	reconnectAgain bool // If true, the active reconnect must retry after teardown
-	disconnecting  bool // If true, voice connection is being permanently torn down
+	Debug     bool // If true, print extra logging -- DEPRECATED
+	LogLevel  int
+	Ready     bool // If true, voice is ready to send/receive audio
+	UserID    string
+	GuildID   string
+	ChannelID string
+	// MaxMessageBytes limits the wire size of a single incoming voice WebSocket
+	// message. Zero falls back to Session.MaxVoiceMessageBytes (or
+	// DefaultMaxVoiceMessageBytes); a negative value disables the limit.
+	MaxMessageBytes int64
+	deaf            bool
+	mute            bool
+	speaking        bool
+	reconnecting    bool // If true, voice connection is trying to reconnect
+	reconnectAgain  bool // If true, the active reconnect must retry after teardown
+	disconnecting   bool // If true, voice connection is being permanently torn down
 
 	OpusSend chan []byte // Chan for sending opus audio
 	// OpusRecv receives Opus audio from other users. It is nil when the
@@ -115,6 +119,11 @@ type VoiceConnection struct {
 
 	// Last value passed to MediaSinkWants, sent again on each new session.
 	mediaSinkWants *VoiceMediaSinkWants
+
+	// Tracks consecutive oversized voice frames so a hostile voice server
+	// cannot force a tight reconnect/resume spin.
+	lastOversizedAt  time.Time
+	oversizedBackoff time.Duration
 
 	voiceSpeakingUpdateHandlers []VoiceSpeakingUpdateHandler
 }
@@ -849,6 +858,7 @@ func (v *VoiceConnection) open() (err error) {
 		v.log(LogDebug, "voice struct: %p (details redacted)\n", v)
 		return
 	}
+	applyWebsocketReadLimit(wsConn, v.maxMessageBytes())
 	defer func() {
 		if wsConn != nil {
 			_ = wsConn.Close()
@@ -928,8 +938,11 @@ func (v *VoiceConnection) wsListen(wsConn *websocket.Conn, closeChan <-chan stru
 	v.log(LogInformational, "called")
 	defer wsConn.Close()
 
+	limit := v.maxMessageBytes()
+	applyWebsocketReadLimit(wsConn, limit)
+
 	for {
-		messageType, message, err := wsConn.ReadMessage()
+		messageType, message, err := readWebsocketMessageLimited(wsConn, limit, "voice")
 		if err != nil {
 			select {
 			case <-closeChan:
@@ -1014,11 +1027,31 @@ func (v *VoiceConnection) wsListen(wsConn *websocket.Conn, closeChan <-chan stru
 			// Detect if we have been closed manually. If a Close() has already
 			// happened, the websocket we are listening on will be different to the
 			// current session.
+			var oversizedDelay time.Duration
+			var disconnectCancel <-chan struct{}
 			v.Lock()
 			sameConnection := v.wsConn == wsConn
 			endpoint := v.endpoint
 			if sameConnection {
 				v.wsConn = nil
+				if errors.Is(err, ErrPayloadTooLarge) {
+					now := time.Now()
+					if !v.lastOversizedAt.IsZero() && now.Sub(v.lastOversizedAt) < defaultGatewayStableAfter {
+						if v.oversizedBackoff <= 0 {
+							v.oversizedBackoff = time.Second
+						} else {
+							v.oversizedBackoff = min(v.oversizedBackoff*2, 60*time.Second)
+						}
+						oversizedDelay = v.oversizedBackoff
+					} else {
+						v.oversizedBackoff = 0
+					}
+					v.lastOversizedAt = now
+					disconnectCancel = v.disconnectCancel
+				} else {
+					v.lastOversizedAt = time.Time{}
+					v.oversizedBackoff = 0
+				}
 			}
 			v.Unlock()
 			if sameConnection {
@@ -1027,7 +1060,21 @@ func (v *VoiceConnection) wsListen(wsConn *websocket.Conn, closeChan <-chan stru
 
 				// Start reconnect goroutine then exit.
 				canResume := !isCloseErr || closeErr.Code == 4015 || closeErr.Code < 4000
-				go v.reconnectWithResume(canResume, nil, closeChan)
+				go func() {
+					if oversizedDelay > 0 {
+						timer := time.NewTimer(oversizedDelay)
+						select {
+						case <-timer.C:
+						case <-closeChan:
+							timer.Stop()
+							return
+						case <-disconnectCancel:
+							timer.Stop()
+							return
+						}
+					}
+					v.reconnectWithResume(canResume, nil, closeChan)
+				}()
 			}
 			return
 		}

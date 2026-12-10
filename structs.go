@@ -88,6 +88,25 @@ type Session struct {
 	// Max number of REST API retries
 	MaxRestRetries int
 
+	// MaxGatewayMessageBytes limits the wire size of a single incoming gateway
+	// WebSocket message. Zero uses DefaultMaxGatewayMessageBytes; a negative
+	// value disables the limit.
+	MaxGatewayMessageBytes int64
+
+	// MaxGatewayInflateBytes limits the decompressed size of a single
+	// zlib-compressed gateway payload. Zero uses DefaultMaxGatewayInflateBytes;
+	// a negative value disables the limit.
+	MaxGatewayInflateBytes int64
+
+	// MaxVoiceMessageBytes limits the wire size of a single incoming voice
+	// WebSocket message when VoiceConnection.MaxMessageBytes is zero. Zero uses
+	// DefaultMaxVoiceMessageBytes; a negative value disables the limit.
+	MaxVoiceMessageBytes int64
+
+	// MaxRESTResponseBytes limits the size of a single REST HTTP response body.
+	// Zero uses DefaultMaxRESTResponseBytes; a negative value disables the limit.
+	MaxRESTResponseBytes int64
+
 	// Status stores the current status of the websocket connection
 	// this is being tested, may stay, may go away.
 	status int32

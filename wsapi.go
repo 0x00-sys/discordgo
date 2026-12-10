@@ -411,6 +411,7 @@ func (s *Session) open(retryCancel <-chan struct{}) error {
 	wsConn.SetCloseHandler(func(code int, text string) error {
 		return nil
 	})
+	applyWebsocketReadLimit(wsConn, s.maxGatewayMessageBytes())
 
 	defer func() {
 		// because of this, all code below must set err to the error
@@ -596,6 +597,14 @@ func (s *Session) waitForGatewayReady(wsConn *websocket.Conn, allowDispatchRepla
 		}()
 	}
 
+	msgLimit := s.maxGatewayMessageBytes()
+	inflateLimit := s.maxGatewayInflateBytes()
+	applyWebsocketReadLimit(wsConn, msgLimit)
+
+	var readBuffer gatewayReadBuffer
+	defer readBuffer.release()
+	releaseReadBuffer := readBuffer.release
+
 	for {
 		// Refresh the deadline for every message so it bounds the time
 		// without data from the gateway rather than the total startup
@@ -607,10 +616,17 @@ func (s *Session) waitForGatewayReady(wsConn *websocket.Conn, allowDispatchRepla
 			}
 		}
 
-		mt, m, err := wsConn.ReadMessage()
+		mt, m, err := readBuffer.readMessageWithLimits(wsConn, msgLimit, inflateLimit)
+		if err != nil {
+			var corruptErr *gatewayCorruptFrameError
+			if errors.As(err, &corruptErr) {
+				err = corruptErr.err
+			}
+		}
 		s.Lock()
 		if s.wsConn != wsConn {
 			s.Unlock()
+			readBuffer.release()
 			return nil, ErrWSNotFound
 		}
 		if err != nil {
@@ -618,16 +634,19 @@ func (s *Session) waitForGatewayReady(wsConn *websocket.Conn, allowDispatchRepla
 				s.resetGatewayResumeStateLocked()
 			}
 			s.Unlock()
+			readBuffer.release()
 			return nil, err
 		}
 
 		err = s.openGatewayControlEvent(mt, m, 0, allowDispatchReplay, "READY", "RESUMED")
 		s.Unlock()
 		if err != nil {
+			readBuffer.release()
 			return nil, err
 		}
 
-		e, err := s.onEventForConnection(wsConn, mt, m)
+		e, err := s.onEventForConnectionReleasing(wsConn, mt, m, releaseReadBuffer)
+		readBuffer.release()
 		if err != nil {
 			return e, err
 		}
@@ -649,11 +668,16 @@ func (s *Session) readGatewayHello(wsConn *websocket.Conn) (messageType int, mes
 		}()
 	}
 
-	return wsConn.ReadMessage()
+	msgLimit := s.maxGatewayMessageBytes()
+	applyWebsocketReadLimit(wsConn, msgLimit)
+	return readGatewayMessageLimited(wsConn, msgLimit, s.maxGatewayInflateBytes())
 }
 
 func (s *Session) openGatewayControlEvent(messageType int, message []byte, expectedOperation int, allowDispatchBeforeExpected bool, expectedEventTypes ...string) error {
-	e, err := peekGatewayEvent(messageType, message)
+	e, err := decodeGatewayEventWithLimit(messageType, message, s.maxGatewayInflateBytes())
+	if errors.Is(err, ErrPayloadTooLarge) {
+		return err
+	}
 	if err != nil || e == nil {
 		return nil
 	}
@@ -704,7 +728,7 @@ func peekGatewayEvent(messageType int, message []byte) (*Event, error) {
 // GUILD_CREATE, from pinning its inflate buffer in the pool.
 const maxPooledGatewayInflateBuffer = 64 << 10
 
-var gatewayInflateBufferPool = sync.Pool{New: func() interface{} { return new(bytes.Buffer) }}
+var gatewayInflateBufferPool = sync.Pool{New: func() interface{} { return new(gatewayInflateState) }}
 
 // decodeGatewayEvent decodes one gateway payload, inflating it first when it
 // is a zlib compressed binary message. A compressed payload is read to the
@@ -712,27 +736,32 @@ var gatewayInflateBufferPool = sync.Pool{New: func() interface{} { return new(by
 // error. Event.RawData is a json.RawMessage and gets its own copy of the
 // bytes, so the inflate buffer is reused once decoding returns.
 func decodeGatewayEvent(messageType int, message []byte) (*Event, error) {
+	return decodeGatewayEventWithLimit(messageType, message, DefaultMaxGatewayInflateBytes)
+}
+
+func decodeGatewayEventWithLimit(messageType int, message []byte, inflateLimit int64) (*Event, error) {
 	if messageType == websocket.BinaryMessage {
-		z, err := acquireGatewayZlibReader(bytes.NewReader(message))
+		state := gatewayInflateBufferPool.Get().(*gatewayInflateState)
+		defer func() {
+			state.br.Reset(nil)
+			if state.buf.Cap() <= maxPooledGatewayInflateBuffer {
+				state.buf.Reset()
+				gatewayInflateBufferPool.Put(state)
+			}
+		}()
+		state.br.Reset(message)
+		z, err := acquireGatewayZlibReader(&state.br)
 		if err != nil {
 			return nil, err
 		}
-		buf := gatewayInflateBufferPool.Get().(*bytes.Buffer)
-		defer func() {
-			if buf.Cap() <= maxPooledGatewayInflateBuffer {
-				buf.Reset()
-				gatewayInflateBufferPool.Put(buf)
-			}
-		}()
-		buf.Reset()
-		_, err = buf.ReadFrom(z)
+		data, _, err := readPooledOrLimited(z, &state.buf, maxPooledGatewayInflateBuffer, inflateLimit, "gateway inflate")
 		if closeErr := releaseGatewayZlibReader(z); err == nil {
 			err = closeErr
 		}
 		if err != nil {
 			return nil, err
 		}
-		message = buf.Bytes()
+		message = data
 	}
 
 	var e *Event
@@ -746,54 +775,65 @@ func (s *Session) listen(wsConn *websocket.Conn, listening <-chan interface{}) {
 
 	s.log(LogInformational, "called")
 
+	msgLimit := s.maxGatewayMessageBytes()
+	inflateLimit := s.maxGatewayInflateBytes()
+	applyWebsocketReadLimit(wsConn, msgLimit)
+
 	var readBuffer gatewayReadBuffer
 	releaseReadBuffer := readBuffer.release
 
-	for {
+	handleReadErr := func(readErr error) {
+		// Detect if we have been closed manually. If a Close() has already
+		// happened, the websocket we are listening on will be different to
+		// the current session.
+		s.RLock()
+		sameConnection := s.wsConn == wsConn
+		gateway := s.gateway
+		s.RUnlock()
 
-		messageType, message, err := readBuffer.readMessage(wsConn)
-
-		if err != nil {
-			readErr := err
-
-			// Detect if we have been closed manually. If a Close() has already
-			// happened, the websocket we are listening on will be different to
-			// the current session.
-			s.RLock()
-			sameConnection := s.wsConn == wsConn
-			gateway := s.gateway
-			s.RUnlock()
-
-			if sameConnection {
-
-				s.log(LogWarning, "error reading from gateway %s websocket, %s", gateway, readErr)
-				closeCode := websocket.CloseNormalClosure
-				if shouldReconnectOnGatewayClose(readErr) {
-					closeCode = websocket.CloseServiceRestart
-				}
-
-				// There has been an error reading, close the websocket so that
-				// OnDisconnect event is emitted.
-				closed, cancel, err := s.closeWithCodeForConnection(wsConn, closeCode, shouldStartNewGatewaySessionOnClose(readErr))
-				if err != nil {
-					s.log(LogWarning, "error closing session connection, %s", err)
-				}
-				if !closed {
-					return
-				}
-
-				if !shouldReconnectOnGatewayClose(readErr) {
-					s.log(LogInformational, "not reconnecting after terminal gateway close, %s", readErr)
-					if !reconnectCanceled(cancel) {
-						s.emitTerminalDisconnect(readErr)
-					}
-					return
-				}
-
-				s.log(LogInformational, "calling reconnect() now")
-				s.reconnect(cancel)
+		if sameConnection {
+			s.log(LogWarning, "error reading from gateway %s websocket, %s", gateway, readErr)
+			closeCode := websocket.CloseNormalClosure
+			if errors.Is(readErr, ErrPayloadTooLarge) {
+				closeCode = websocket.CloseMessageTooBig
+			} else if shouldReconnectOnGatewayClose(readErr) {
+				closeCode = websocket.CloseServiceRestart
 			}
 
+			// There has been an error reading, close the websocket so that
+			// OnDisconnect event is emitted.
+			closed, cancel, err := s.closeWithCodeForConnection(wsConn, closeCode, shouldStartNewGatewaySessionOnClose(readErr))
+			if err != nil {
+				s.log(LogWarning, "error closing session connection, %s", err)
+			}
+			if !closed {
+				return
+			}
+
+			if !shouldReconnectOnGatewayClose(readErr) {
+				s.log(LogInformational, "not reconnecting after terminal gateway close, %s", readErr)
+				if !reconnectCanceled(cancel) {
+					s.emitTerminalDisconnect(readErr)
+				}
+				return
+			}
+
+			s.log(LogInformational, "calling reconnect() now")
+			s.reconnect(cancel)
+		}
+	}
+
+	for {
+
+		messageType, message, err := readBuffer.readMessageWithLimits(wsConn, msgLimit, inflateLimit)
+
+		if err != nil {
+			var corruptErr *gatewayCorruptFrameError
+			if errors.As(err, &corruptErr) {
+				s.log(LogError, "error decoding websocket message, %s", corruptErr.err)
+				continue
+			}
+			handleReadErr(err)
 			return
 		}
 
@@ -806,8 +846,12 @@ func (s *Session) listen(wsConn *websocket.Conn, listening <-chan interface{}) {
 		default:
 			// The buffer goes back to the pool as soon as the message is
 			// decoded, before handlers run or an Op 7/Op 9 reconnects.
-			_, _ = s.onEventForConnectionReleasing(wsConn, messageType, message, releaseReadBuffer)
+			_, eventErr := s.onEventForConnectionReleasing(wsConn, messageType, message, releaseReadBuffer)
 			readBuffer.release()
+			if eventErr != nil && errors.Is(eventErr, ErrPayloadTooLarge) {
+				handleReadErr(eventErr)
+				return
+			}
 
 		}
 	}
@@ -822,24 +866,81 @@ var gatewayReadBufferPool = sync.Pool{New: func() interface{} { return new(bytes
 // gatewayReadBuffer holds the pooled buffer for the message listen is
 // handling. Idle connections hold no buffer.
 type gatewayReadBuffer struct {
-	buf *bytes.Buffer
+	buf         *bytes.Buffer
+	frameReader wsFrameReader
 }
 
-// readMessage reads the next message into a pooled buffer. The returned bytes
-// are valid until release is called.
+// readMessage reads the next message into a pooled buffer using default size
+// limits. The returned bytes are valid until release is called.
 func (b *gatewayReadBuffer) readMessage(wsConn *websocket.Conn) (int, []byte, error) {
+	return b.readMessageWithLimits(wsConn, DefaultMaxGatewayMessageBytes, DefaultMaxGatewayInflateBytes)
+}
+
+// readMessageWithLimits reads the next gateway message enforcing msgLimit on
+// wire bytes and streaming zlib-compressed binary messages directly through
+// inflateLimit without buffering the full compressed payload in memory.
+func (b *gatewayReadBuffer) readMessageWithLimits(wsConn *websocket.Conn, msgLimit, inflateLimit int64) (int, []byte, error) {
 	b.release()
 	messageType, r, err := wsConn.NextReader()
 	if err != nil {
-		return messageType, nil, err
+		return messageType, nil, wrapReadLimitError(err, msgLimit, "gateway")
 	}
-	b.buf = gatewayReadBufferPool.Get().(*bytes.Buffer)
-	b.buf.Reset()
-	if _, err := b.buf.ReadFrom(r); err != nil {
-		b.release()
-		return messageType, nil, err
+
+	buf := gatewayReadBufferPool.Get().(*bytes.Buffer)
+	if messageType == websocket.BinaryMessage {
+		b.frameReader.reset(r, msgLimit, "gateway")
+		z, zerr := acquireGatewayZlibReader(&b.frameReader)
+		if zerr != nil {
+			transportErr := b.frameReader.transport
+			b.frameReader.r = nil
+			releasePooledBytesBuffer(&gatewayReadBufferPool, buf, maxPooledGatewayReadBuffer)
+			if transportErr != nil {
+				return messageType, nil, transportErr
+			}
+			return messageType, nil, &gatewayCorruptFrameError{err: zerr}
+		}
+
+		data, usedBuf, readErr := readPooledOrLimited(z, buf, maxPooledGatewayReadBuffer, inflateLimit, "gateway inflate")
+		if closeErr := releaseGatewayZlibReader(z); readErr == nil {
+			readErr = closeErr
+		}
+		if readErr != nil {
+			transportErr := b.frameReader.transport
+			b.frameReader.r = nil
+			releasePooledBytesBuffer(&gatewayReadBufferPool, buf, maxPooledGatewayReadBuffer)
+			if transportErr != nil {
+				return messageType, nil, transportErr
+			}
+			if errors.Is(readErr, ErrPayloadTooLarge) {
+				return messageType, nil, readErr
+			}
+			return messageType, nil, &gatewayCorruptFrameError{err: readErr}
+		}
+		drainErr := drainWSFrameReader(&b.frameReader)
+		b.frameReader.r = nil
+		if drainErr != nil {
+			releasePooledBytesBuffer(&gatewayReadBufferPool, buf, maxPooledGatewayReadBuffer)
+			return messageType, nil, drainErr
+		}
+		if usedBuf {
+			b.buf = buf
+		} else {
+			releasePooledBytesBuffer(&gatewayReadBufferPool, buf, maxPooledGatewayReadBuffer)
+		}
+		return websocket.TextMessage, data, nil
 	}
-	return messageType, b.buf.Bytes(), nil
+
+	data, usedBuf, readErr := readPooledOrLimited(r, buf, maxPooledGatewayReadBuffer, msgLimit, "gateway")
+	if readErr != nil {
+		releasePooledBytesBuffer(&gatewayReadBufferPool, buf, maxPooledGatewayReadBuffer)
+		return messageType, nil, readErr
+	}
+	if usedBuf {
+		b.buf = buf
+	} else {
+		releasePooledBytesBuffer(&gatewayReadBufferPool, buf, maxPooledGatewayReadBuffer)
+	}
+	return messageType, data, nil
 }
 
 // release returns the buffer to the pool. It is safe to call more than once.
@@ -847,10 +948,7 @@ func (b *gatewayReadBuffer) release() {
 	if b.buf == nil {
 		return
 	}
-	if b.buf.Cap() <= maxPooledGatewayReadBuffer {
-		b.buf.Reset()
-		gatewayReadBufferPool.Put(b.buf)
-	}
+	releasePooledBytesBuffer(&gatewayReadBufferPool, b.buf, maxPooledGatewayReadBuffer)
 	b.buf = nil
 }
 
@@ -1365,7 +1463,7 @@ func (s *Session) onEventForConnection(wsConn *websocket.Conn, messageType int, 
 func (s *Session) onEventForConnectionReleasing(wsConn *websocket.Conn, messageType int, message []byte, release func()) (*Event, error) {
 
 	// Decode the event into an Event struct, inflating it first if needed.
-	e, err := decodeGatewayEvent(messageType, message)
+	e, err := decodeGatewayEventWithLimit(messageType, message, s.maxGatewayInflateBytes())
 	if err != nil {
 		s.log(LogError, "error decoding websocket message, %s", err)
 		return e, err

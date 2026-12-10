@@ -71,6 +71,8 @@ func (v *VoiceConnection) resumeVoice() (err error) {
 	if err != nil {
 		return fmt.Errorf("dialing voice resume websocket: %w", err)
 	}
+	limit := v.maxMessageBytes()
+	applyWebsocketReadLimit(conn, limit)
 	resumed := false
 	defer func() {
 		if resumed {
@@ -128,7 +130,7 @@ func (v *VoiceConnection) resumeVoice() (err error) {
 		return fmt.Errorf("setting voice resume deadline: %w", err)
 	}
 	for {
-		messageType, message, readErr := conn.ReadMessage()
+		messageType, message, readErr := readWebsocketMessageLimited(conn, limit, "voice")
 		if readErr != nil {
 			return fmt.Errorf("waiting for voice resume: %w", readErr)
 		}

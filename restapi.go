@@ -21,7 +21,6 @@ import (
 	_ "image/jpeg" // For JPEG decoding
 	_ "image/png"  // For PNG decoding
 	"io"
-	"io/ioutil"
 	"log"
 	"mime"
 	"net/http"
@@ -182,6 +181,7 @@ type RequestConfig struct {
 	Request                *http.Request
 	ShouldRetryOnRateLimit bool
 	MaxRestRetries         int
+	MaxResponseBytes       int64
 	Client                 *http.Client
 }
 
@@ -190,6 +190,7 @@ func newRequestConfig(s *Session, req *http.Request) *RequestConfig {
 	return &RequestConfig{
 		ShouldRetryOnRateLimit: s.ShouldRetryOnRateLimit,
 		MaxRestRetries:         s.MaxRestRetries,
+		MaxResponseBytes:       s.maxRESTResponseBytes(),
 		Client:                 s.Client,
 		Request:                req,
 	}
@@ -219,6 +220,15 @@ func WithRetryOnRatelimit(retry bool) RequestOption {
 func WithRestRetries(max int) RequestOption {
 	return func(cfg *RequestConfig) {
 		cfg.MaxRestRetries = max
+	}
+}
+
+// WithMaxResponseBytes overrides the maximum response body size in bytes for
+// this request. Zero uses DefaultMaxRESTResponseBytes; a negative value
+// disables the limit.
+func WithMaxResponseBytes(limit int64) RequestOption {
+	return func(cfg *RequestConfig) {
+		cfg.MaxResponseBytes = limit
 	}
 }
 
@@ -471,14 +481,18 @@ func (s *Session) requestWithLockedBucketAttempt(method, urlStr, contentType str
 
 	// Publish a known cooldown before releasing the bucket or reading a body
 	// that may stall or fail. Later body-derived deadlines can only extend it.
+	headerCooldownSet := false
+	isGlobalRateLimitHeader := false
 	if resp.StatusCode == http.StatusTooManyRequests {
+		isGlobalRateLimitHeader = strings.EqualFold(resp.Header.Get("X-Ratelimit-Global"), "true") || strings.EqualFold(resp.Header.Get("X-Ratelimit-Scope"), "global")
 		if retryAfter, parseErr := retryAfterHeader(resp.Header); parseErr == nil && retryAfter > 0 {
 			reset := time.Now().Add(retryAfter)
-			if strings.EqualFold(resp.Header.Get("X-Ratelimit-Global"), "true") || strings.EqualFold(resp.Header.Get("X-Ratelimit-Scope"), "global") {
+			if isGlobalRateLimitHeader {
 				bucket.setGlobalReset(reset)
 			} else {
 				bucket.setRetryReset(reset)
 			}
+			headerCooldownSet = true
 		}
 	}
 
@@ -487,8 +501,16 @@ func (s *Session) requestWithLockedBucketAttempt(method, urlStr, contentType str
 		return
 	}
 
-	response, err = ioutil.ReadAll(resp.Body)
+	response, err = readRESTResponseBody(req.Method, resp, resolveByteLimit(cfg.MaxResponseBytes, DefaultMaxRESTResponseBytes))
 	if err != nil {
+		if resp.StatusCode == http.StatusTooManyRequests && !headerCooldownSet && errors.Is(err, ErrPayloadTooLarge) {
+			s.log(LogWarning, "%s returned an oversized 429 without Retry-After, pausing for %v", redactedURL(urlStr), nonJSONRateLimitCooldown)
+			if isGlobalRateLimitHeader {
+				bucket.setGlobalReset(time.Now().Add(nonJSONRateLimitCooldown))
+			} else {
+				bucket.setRetryReset(time.Now().Add(nonJSONRateLimitCooldown))
+			}
+		}
 		return
 	}
 
