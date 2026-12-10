@@ -1,0 +1,716 @@
+package discordgo
+
+import (
+	"fmt"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"testing"
+)
+
+type guildSnapshotExpectation struct {
+	guild       *Guild
+	memberCount int
+	memberIDs   []string
+	memberNicks []string
+	presenceIDs []string
+	statuses    []Status
+	roleIDs     []string
+	roleNames   []string
+	channelIDs  []string
+	voiceUsers  []string
+	emojiIDs    []string
+}
+
+func captureGuildSnapshot(g *Guild) guildSnapshotExpectation {
+	exp := guildSnapshotExpectation{
+		guild:       g,
+		memberCount: g.MemberCount,
+		memberIDs:   make([]string, len(g.Members)),
+		memberNicks: make([]string, len(g.Members)),
+		presenceIDs: make([]string, len(g.Presences)),
+		statuses:    make([]Status, len(g.Presences)),
+		roleIDs:     make([]string, len(g.Roles)),
+		roleNames:   make([]string, len(g.Roles)),
+		channelIDs:  make([]string, len(g.Channels)),
+		voiceUsers:  make([]string, len(g.VoiceStates)),
+		emojiIDs:    make([]string, len(g.Emojis)),
+	}
+	for i, m := range g.Members {
+		if m != nil && m.User != nil {
+			exp.memberIDs[i] = m.User.ID
+			exp.memberNicks[i] = m.Nick
+		}
+	}
+	for i, p := range g.Presences {
+		if p != nil && p.User != nil {
+			exp.presenceIDs[i] = p.User.ID
+			exp.statuses[i] = p.Status
+		}
+	}
+	for i, r := range g.Roles {
+		if r != nil {
+			exp.roleIDs[i] = r.ID
+			exp.roleNames[i] = r.Name
+		}
+	}
+	for i, c := range g.Channels {
+		if c != nil {
+			exp.channelIDs[i] = c.ID
+		}
+	}
+	for i, v := range g.VoiceStates {
+		if v != nil {
+			exp.voiceUsers[i] = v.UserID
+		}
+	}
+	for i, e := range g.Emojis {
+		if e != nil {
+			exp.emojiIDs[i] = e.ID
+		}
+	}
+	return exp
+}
+
+func verifyGuildSnapshot(t *testing.T, exp guildSnapshotExpectation) {
+	t.Helper()
+	g := exp.guild
+	if g.MemberCount != exp.memberCount {
+		t.Errorf("snapshot MemberCount mutated: got %d, want %d", g.MemberCount, exp.memberCount)
+		return
+	}
+	if len(g.Members) != len(exp.memberIDs) {
+		t.Errorf("snapshot Members len mutated: got %d, want %d", len(g.Members), len(exp.memberIDs))
+		return
+	}
+	for i, m := range g.Members {
+		if m == nil || m.User == nil || m.User.ID != exp.memberIDs[i] || m.Nick != exp.memberNicks[i] {
+			t.Errorf("snapshot Members[%d] mutated: got %+v, want id=%q nick=%q", i, m, exp.memberIDs[i], exp.memberNicks[i])
+			return
+		}
+	}
+	if len(g.Presences) != len(exp.presenceIDs) {
+		t.Errorf("snapshot Presences len mutated: got %d, want %d", len(g.Presences), len(exp.presenceIDs))
+		return
+	}
+	for i, p := range g.Presences {
+		if p == nil || p.User == nil || p.User.ID != exp.presenceIDs[i] || p.Status != exp.statuses[i] {
+			t.Errorf("snapshot Presences[%d] mutated: got %+v, want id=%q status=%q", i, p, exp.presenceIDs[i], exp.statuses[i])
+			return
+		}
+	}
+	if len(g.Roles) != len(exp.roleIDs) {
+		t.Errorf("snapshot Roles len mutated: got %d, want %d", len(g.Roles), len(exp.roleIDs))
+		return
+	}
+	for i, r := range g.Roles {
+		if r == nil || r.ID != exp.roleIDs[i] || r.Name != exp.roleNames[i] {
+			t.Errorf("snapshot Roles[%d] mutated: got %+v, want id=%q name=%q", i, r, exp.roleIDs[i], exp.roleNames[i])
+			return
+		}
+	}
+	if len(g.Channels) != len(exp.channelIDs) {
+		t.Errorf("snapshot Channels len mutated: got %d, want %d", len(g.Channels), len(exp.channelIDs))
+		return
+	}
+	for i, c := range g.Channels {
+		if c == nil || c.ID != exp.channelIDs[i] {
+			t.Errorf("snapshot Channels[%d] mutated: got %+v, want id=%q", i, c, exp.channelIDs[i])
+			return
+		}
+	}
+	if len(g.VoiceStates) != len(exp.voiceUsers) {
+		t.Errorf("snapshot VoiceStates len mutated: got %d, want %d", len(g.VoiceStates), len(exp.voiceUsers))
+		return
+	}
+	for i, v := range g.VoiceStates {
+		if v == nil || v.UserID != exp.voiceUsers[i] {
+			t.Errorf("snapshot VoiceStates[%d] mutated: got %+v, want user=%q", i, v, exp.voiceUsers[i])
+			return
+		}
+	}
+	if len(g.Emojis) != len(exp.emojiIDs) {
+		t.Errorf("snapshot Emojis len mutated: got %d, want %d", len(g.Emojis), len(exp.emojiIDs))
+		return
+	}
+	for i, e := range g.Emojis {
+		if e == nil || e.ID != exp.emojiIDs[i] {
+			t.Errorf("snapshot Emojis[%d] mutated: got %+v, want id=%q", i, e, exp.emojiIDs[i])
+			return
+		}
+	}
+}
+
+func TestStateSnapshotImmutabilityStress(t *testing.T) {
+	state := NewState()
+	session := &Session{StateEnabled: true, State: state}
+
+	const initialMembers = 64
+	members := make([]*Member, initialMembers)
+	presences := make([]*Presence, initialMembers)
+	for i := range initialMembers {
+		uid := fmt.Sprintf("u-%d", i)
+		members[i] = &Member{
+			GuildID: "g1",
+			Nick:    fmt.Sprintf("init-%d", i),
+			Roles:   []string{"r0"},
+			User:    &User{ID: uid, Username: "name-" + uid},
+		}
+		presences[i] = &Presence{
+			User:   &User{ID: uid},
+			Status: StatusOnline,
+		}
+	}
+	if err := state.GuildAdd(&Guild{
+		ID:          "g1",
+		Name:        "stress-guild",
+		MemberCount: initialMembers,
+		Members:     members,
+		Presences:   presences,
+		Roles:       []*Role{{ID: "g1", Name: "@everyone", Permissions: PermissionViewChannel}, {ID: "r0", Name: "role-0"}},
+		Channels:    []*Channel{{ID: "c0", GuildID: "g1", Type: ChannelTypeGuildText, Name: "general"}},
+		Emojis:      []*Emoji{{ID: "e0", Name: "smile"}},
+		VoiceStates: []*VoiceState{{GuildID: "g1", ChannelID: "c0", UserID: "u-0"}},
+	}); err != nil {
+		t.Fatalf("GuildAdd: %v", err)
+	}
+
+	// Capture initial snapshots via BOTH State.Guild and direct external RLock iteration.
+	var heldMu sync.Mutex
+	var held []guildSnapshotExpectation
+
+	g0, err := state.Guild("g1")
+	if err != nil {
+		t.Fatalf("Guild: %v", err)
+	}
+	held = append(held, captureGuildSnapshot(g0))
+
+	state.RLock()
+	for _, g := range state.Guilds {
+		held = append(held, captureGuildSnapshot(g))
+	}
+	state.RUnlock()
+
+	var stop atomic.Bool
+	var readerWG sync.WaitGroup
+
+	// 8 concurrent readers mixing State.Guild, external RLock/RLocker/TryRLock,
+	// State.Member, State.Presence, State.Role, State.Emoji, State.VoiceState,
+	// State.UserChannelPermissions, and continuous verification of held snapshots.
+	readerWG.Add(8)
+	for r := range 8 {
+		readerID := r
+		go func() {
+			defer readerWG.Done()
+			for i := 0; !stop.Load(); i++ {
+				switch (readerID + i) % 7 {
+				case 0:
+					if g, err := state.Guild("g1"); err == nil {
+						snap := captureGuildSnapshot(g)
+						heldMu.Lock()
+						if len(held) < 64 {
+							held = append(held, snap)
+						}
+						heldMu.Unlock()
+					}
+				case 1:
+					state.RLock()
+					for _, g := range state.Guilds {
+						_ = g.MemberCount
+						for _, m := range g.Members {
+							if m != nil && m.User != nil {
+								_ = m.Nick
+								_ = m.User.Username
+							}
+						}
+						for _, p := range g.Presences {
+							if p != nil && p.User != nil {
+								_ = p.Status
+							}
+						}
+					}
+					state.RUnlock()
+				case 2:
+					locker := state.RLocker()
+					locker.Lock()
+					for _, g := range state.Guilds {
+						_ = len(g.Members)
+						_ = len(g.Presences)
+					}
+					locker.Unlock()
+				case 3:
+					if state.TryRLock() {
+						for _, g := range state.Guilds {
+							_ = len(g.Roles)
+						}
+						state.RUnlock()
+					}
+				case 4:
+					uid := fmt.Sprintf("u-%d", i%initialMembers)
+					_, _ = state.Member("g1", uid)
+					_, _ = state.Presence("g1", uid)
+					_, _ = state.VoiceState("g1", uid)
+				case 5:
+					_, _ = state.Role("g1", "r0")
+					_, _ = state.Emoji("g1", "e0")
+					_, _ = state.UserChannelPermissions("u-0", "c0")
+				case 6:
+					heldMu.Lock()
+					snap := held[i%len(held)]
+					heldMu.Unlock()
+					verifyGuildSnapshot(t, snap)
+				}
+			}
+		}()
+	}
+
+	// Stream a rich sequence of real State.OnInterface events.
+	const rounds = 300
+	statuses := []Status{StatusOnline, StatusIdle, StatusDoNotDisturb}
+	for i := range rounds {
+		uid := fmt.Sprintf("u-%d", i%initialMembers)
+		dynUID := fmt.Sprintf("dyn-%d", i)
+
+		if err := state.OnInterface(session, &GuildMemberUpdate{
+			Member: &Member{
+				GuildID: "g1",
+				Nick:    fmt.Sprintf("upd-%d", i),
+				Roles:   []string{"r0"},
+				User:    &User{ID: uid, Username: fmt.Sprintf("uupd-%d", i)},
+			},
+		}); err != nil {
+			t.Fatalf("GuildMemberUpdate %d: %v", i, err)
+		}
+
+		if err := state.OnInterface(session, &PresenceUpdate{
+			GuildID: "g1",
+			Presence: Presence{
+				User:   &User{ID: uid},
+				Status: statuses[i%len(statuses)],
+			},
+		}); err != nil {
+			t.Fatalf("PresenceUpdate %d: %v", i, err)
+		}
+
+		if err := state.OnInterface(session, &GuildMemberAdd{
+			Member: &Member{
+				GuildID: "g1",
+				Nick:    "dyn",
+				User:    &User{ID: dynUID, Username: dynUID},
+			},
+		}); err != nil {
+			t.Fatalf("GuildMemberAdd %d: %v", i, err)
+		}
+
+		if err := state.OnInterface(session, &PresenceUpdate{
+			GuildID:  "g1",
+			Presence: Presence{User: &User{ID: dynUID}, Status: StatusOnline},
+		}); err != nil {
+			t.Fatalf("PresenceUpdate dyn %d: %v", i, err)
+		}
+
+		if err := state.OnInterface(session, &GuildMemberRemove{
+			Member: &Member{
+				GuildID: "g1",
+				User:    &User{ID: dynUID},
+			},
+		}); err != nil {
+			t.Fatalf("GuildMemberRemove %d: %v", i, err)
+		}
+
+		if i%10 == 0 {
+			if err := state.OnInterface(session, &GuildRoleUpdate{
+				GuildRole: &GuildRole{
+					GuildID: "g1",
+					Role:    &Role{ID: "r0", Name: fmt.Sprintf("role-%d", i)},
+				},
+			}); err != nil {
+				t.Fatalf("GuildRoleUpdate %d: %v", i, err)
+			}
+			if err := state.OnInterface(session, &VoiceStateUpdate{
+				VoiceState: &VoiceState{GuildID: "g1", ChannelID: "c0", UserID: uid},
+			}); err != nil {
+				t.Fatalf("VoiceStateUpdate join %d: %v", i, err)
+			}
+			if err := state.OnInterface(session, &VoiceStateUpdate{
+				VoiceState: &VoiceState{GuildID: "g1", ChannelID: "", UserID: uid},
+			}); err != nil {
+				t.Fatalf("VoiceStateUpdate leave %d: %v", i, err)
+			}
+			if err := state.EmojiAdd("g1", &Emoji{ID: fmt.Sprintf("e-%d", i), Name: "em"}); err != nil {
+				t.Fatalf("EmojiAdd %d: %v", i, err)
+			}
+			if err := state.OnInterface(session, &GuildMembersChunk{
+				GuildID:   "g1",
+				Members:   []*Member{{Nick: fmt.Sprintf("chunk-%d", i), User: &User{ID: uid, Username: "chunk"}}},
+				Presences: []*Presence{{User: &User{ID: uid}, Status: StatusOnline}},
+			}); err != nil {
+				t.Fatalf("GuildMembersChunk %d: %v", i, err)
+			}
+		}
+	}
+
+	stop.Store(true)
+	readerWG.Wait()
+
+	// Verify EVERY single held snapshot remained bit-for-bit identical.
+	heldMu.Lock()
+	for _, snap := range held {
+		verifyGuildSnapshot(t, snap)
+	}
+	heldMu.Unlock()
+
+	finalGuild, err := state.Guild("g1")
+	if err != nil {
+		t.Fatalf("final Guild: %v", err)
+	}
+	if len(finalGuild.Members) != initialMembers {
+		t.Fatalf("final Members len = %d, want %d", len(finalGuild.Members), initialMembers)
+	}
+	if finalGuild.MemberCount != initialMembers {
+		t.Fatalf("final MemberCount = %d, want %d", finalGuild.MemberCount, initialMembers)
+	}
+}
+
+func TestStateExposedSnapshotAppendCannotRaceBackingArray(t *testing.T) {
+	state := NewState()
+	if err := state.GuildAdd(&Guild{
+		ID: "g1",
+		Members: []*Member{
+			{GuildID: "g1", User: &User{ID: "u0", Username: "u0"}},
+		},
+		Presences: []*Presence{
+			{User: &User{ID: "u0"}, Status: StatusOnline},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Trigger State-owned backing slices with spare capacity.
+	if err := state.MemberAdd(&Member{GuildID: "g1", User: &User{ID: "u1", Username: "u1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.PresenceAdd("g1", &Presence{User: &User{ID: "u1"}, Status: StatusOnline}); err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := state.Guild("g1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cap(snap.Members) != len(snap.Members) {
+		t.Fatalf("exposed snapshot cap(Members)=%d != len=%d", cap(snap.Members), len(snap.Members))
+	}
+	if cap(snap.Presences) != len(snap.Presences) {
+		t.Fatalf("exposed snapshot cap(Presences)=%d != len=%d", cap(snap.Presences), len(snap.Presences))
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range 500 {
+			// External caller appending to its snapshot must never race State's backing array.
+			localM := append(snap.Members, &Member{GuildID: "g1", User: &User{ID: fmt.Sprintf("ext-%d", i)}})
+			localP := append(snap.Presences, &Presence{User: &User{ID: fmt.Sprintf("ext-%d", i)}})
+			if len(localM) != 3 || len(localP) != 3 {
+				t.Errorf("unexpected local append len: %d %d", len(localM), len(localP))
+				return
+			}
+		}
+	}()
+
+	for i := range 500 {
+		id := fmt.Sprintf("w-%d", i)
+		if err := state.MemberAdd(&Member{GuildID: "g1", User: &User{ID: id, Username: id}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := state.PresenceAdd("g1", &Presence{User: &User{ID: id}, Status: StatusOnline}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wg.Wait()
+
+	if len(snap.Members) != 2 || len(snap.Presences) != 2 {
+		t.Fatalf("snapshot mutated: members=%d presences=%d", len(snap.Members), len(snap.Presences))
+	}
+}
+
+func TestStateCallerInputSlicesNeverMutated(t *testing.T) {
+	callerMembers := make([]*Member, 2, 16)
+	callerMembers[0] = &Member{GuildID: "g1", Nick: "m0", User: &User{ID: "u0", Username: "u0"}}
+	callerMembers[1] = &Member{GuildID: "g1", Nick: "m1", User: &User{ID: "u1", Username: "u1"}}
+	callerMembersFull := callerMembers[:cap(callerMembers)]
+
+	callerPresences := make([]*Presence, 2, 16)
+	callerPresences[0] = &Presence{User: &User{ID: "u0"}, Status: StatusOnline}
+	callerPresences[1] = &Presence{User: &User{ID: "u1"}, Status: StatusOnline}
+	callerPresencesFull := callerPresences[:cap(callerPresences)]
+
+	state := NewState()
+	if err := state.GuildAdd(&Guild{
+		ID:        "g1",
+		Members:   callerMembers,
+		Presences: callerPresences,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mutate via add, update, and remove without ever calling State.Guild first.
+	if err := state.MemberAdd(&Member{GuildID: "g1", Nick: "m2", User: &User{ID: "u2", Username: "u2"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.MemberAdd(&Member{GuildID: "g1", Nick: "m0-new", User: &User{ID: "u0", Username: "u0"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.MemberRemove(&Member{GuildID: "g1", User: &User{ID: "u1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.PresenceAdd("g1", &Presence{User: &User{ID: "u2"}, Status: StatusIdle}); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.PresenceAdd("g1", &Presence{User: &User{ID: "u0"}, Status: StatusDoNotDisturb}); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.PresenceRemove("g1", &Presence{User: &User{ID: "u1"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	if callerMembers[0].Nick != "m0" || callerMembers[1].Nick != "m1" {
+		t.Fatalf("caller Members entries mutated: %+v %+v", callerMembers[0], callerMembers[1])
+	}
+	for i := 2; i < len(callerMembersFull); i++ {
+		if callerMembersFull[i] != nil {
+			t.Fatalf("caller Members spare slot %d overwritten with %+v", i, callerMembersFull[i])
+		}
+	}
+	if callerPresences[0].Status != StatusOnline || callerPresences[1].Status != StatusOnline {
+		t.Fatalf("caller Presences entries mutated: %+v %+v", callerPresences[0], callerPresences[1])
+	}
+	for i := 2; i < len(callerPresencesFull); i++ {
+		if callerPresencesFull[i] != nil {
+			t.Fatalf("caller Presences spare slot %d overwritten with %+v", i, callerPresencesFull[i])
+		}
+	}
+}
+
+func TestStateExternalLockDirectMutationRespected(t *testing.T) {
+	state := NewState()
+	if err := state.GuildAdd(&Guild{
+		ID: "g1",
+		Members: []*Member{
+			{GuildID: "g1", Nick: "n0", User: &User{ID: "u0"}},
+			{GuildID: "g1", Nick: "n1", User: &User{ID: "u1"}},
+		},
+		Presences: []*Presence{
+			{User: &User{ID: "u0"}, Status: StatusOnline},
+			{User: &User{ID: "u1"}, Status: StatusIdle},
+		},
+		Roles: []*Role{
+			{ID: "r0", Name: "zero"},
+			{ID: "r1", Name: "one"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Trigger State-owned slices first.
+	if err := state.MemberAdd(&Member{GuildID: "g1", Nick: "n0-a", User: &User{ID: "u0"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.PresenceAdd("g1", &Presence{User: &User{ID: "u0"}, Status: StatusDoNotDisturb}); err != nil {
+		t.Fatal(err)
+	}
+
+	// External caller takes Lock() and directly reorders slices and appends entries.
+	state.Lock()
+	g := state.Guilds[0]
+	g.Members[0], g.Members[1] = g.Members[1], g.Members[0]
+	g.Members = append(g.Members, &Member{GuildID: "g1", Nick: "ext-n2", User: &User{ID: "u2"}})
+	g.Presences[0], g.Presences[1] = g.Presences[1], g.Presences[0]
+	g.Presences = append(g.Presences, &Presence{User: &User{ID: "u2"}, Status: StatusIdle})
+	g.Roles[0], g.Roles[1] = g.Roles[1], g.Roles[0]
+	state.Unlock()
+
+	// Lookups and mutations must respect the external Lock() mutation cleanly.
+	m2, err := state.Member("g1", "u2")
+	if err != nil || m2.Nick != "ext-n2" {
+		t.Fatalf("Member u2 after external Lock = %+v, %v", m2, err)
+	}
+	p2, err := state.Presence("g1", "u2")
+	if err != nil || p2.Status != StatusIdle {
+		t.Fatalf("Presence u2 after external Lock = %+v, %v", p2, err)
+	}
+	p, err := state.Presence("g1", "u0")
+	if err != nil || p.Status != StatusDoNotDisturb {
+		t.Fatalf("Presence after external Lock = %+v, %v", p, err)
+	}
+	r, err := state.Role("g1", "r1")
+	if err != nil || r.Name != "one" {
+		t.Fatalf("Role after external Lock = %+v, %v", r, err)
+	}
+	if err := state.MemberAdd(&Member{GuildID: "g1", Nick: "n0-b", User: &User{ID: "u0"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.MemberRemove(&Member{GuildID: "g1", User: &User{ID: "u1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.MemberRemove(&Member{GuildID: "g1", User: &User{ID: "u2"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.PresenceRemove("g1", &Presence{User: &User{ID: "u1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.PresenceRemove("g1", &Presence{User: &User{ID: "u2"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.RoleAdd("g1", &Role{ID: "r1", Name: "one-updated"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify old guild snapshot held before our mutations was not mutated.
+	if len(g.Members) != 3 || len(g.Presences) != 3 {
+		t.Fatalf("external Lock guild snapshot mutated: members=%d presences=%d", len(g.Members), len(g.Presences))
+	}
+
+	cur, err := state.Guild("g1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cur.Members) != 1 || cur.Members[0].User.ID != "u0" || cur.Members[0].Nick != "n0-b" {
+		t.Fatalf("unexpected current Members: %+v", cur.Members)
+	}
+	if len(cur.Presences) != 1 || cur.Presences[0].User.ID != "u0" {
+		t.Fatalf("unexpected current Presences: %+v", cur.Presences)
+	}
+	r, err = state.Role("g1", "r1")
+	if err != nil || r.Name != "one-updated" {
+		t.Fatalf("unexpected Role r1: %+v, %v", r, err)
+	}
+}
+
+func TestStateO1LookupParityAfterSwapRemove(t *testing.T) {
+	state := NewState()
+	session := &Session{StateEnabled: true, State: state}
+
+	const total = 1000
+	expectedMembers := make(map[string]string, total)
+	expectedPresences := make(map[string]Status, total)
+	members := make([]*Member, total)
+	presences := make([]*Presence, total)
+	for i := range total {
+		id := strconv.Itoa(i)
+		members[i] = &Member{GuildID: "g1", Nick: "nick-" + id, User: &User{ID: id, Username: "u-" + id}}
+		presences[i] = &Presence{User: &User{ID: id}, Status: StatusOnline}
+		expectedMembers[id] = "nick-" + id
+		expectedPresences[id] = StatusOnline
+	}
+	if err := state.GuildAdd(&Guild{
+		ID:          "g1",
+		MemberCount: total,
+		Members:     members,
+		Presences:   presences,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Remove every odd user via OnInterface.
+	for i := 1; i < total; i += 2 {
+		id := strconv.Itoa(i)
+		if err := state.OnInterface(session, &GuildMemberRemove{
+			Member: &Member{GuildID: "g1", User: &User{ID: id}},
+		}); err != nil {
+			t.Fatalf("remove %s: %v", id, err)
+		}
+		delete(expectedMembers, id)
+		delete(expectedPresences, id)
+	}
+
+	// Update every remaining even user.
+	for i := 0; i < total; i += 2 {
+		id := strconv.Itoa(i)
+		nick := "upd-" + id
+		if err := state.OnInterface(session, &GuildMemberUpdate{
+			Member: &Member{GuildID: "g1", Nick: nick, User: &User{ID: id, Username: "u-" + id}},
+		}); err != nil {
+			t.Fatalf("update %s: %v", id, err)
+		}
+		expectedMembers[id] = nick
+		if err := state.OnInterface(session, &PresenceUpdate{
+			GuildID:  "g1",
+			Presence: Presence{User: &User{ID: id}, Status: StatusIdle},
+		}); err != nil {
+			t.Fatalf("presence %s: %v", id, err)
+		}
+		expectedPresences[id] = StatusIdle
+	}
+
+	// Add 250 brand-new users and remove half of them.
+	for i := total; i < total+250; i++ {
+		id := strconv.Itoa(i)
+		if err := state.OnInterface(session, &GuildMemberAdd{
+			Member: &Member{GuildID: "g1", Nick: "new-" + id, User: &User{ID: id, Username: "u-" + id}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		expectedMembers[id] = "new-" + id
+	}
+	for i := total; i < total+125; i++ {
+		id := strconv.Itoa(i)
+		if err := state.OnInterface(session, &GuildMemberRemove{
+			Member: &Member{GuildID: "g1", User: &User{ID: id}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		delete(expectedMembers, id)
+	}
+
+	g, err := state.Guild("g1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(g.Members) != len(expectedMembers) || g.MemberCount != len(expectedMembers) {
+		t.Fatalf("Members len=%d MemberCount=%d, want %d", len(g.Members), g.MemberCount, len(expectedMembers))
+	}
+	if len(g.Presences) != len(expectedPresences) {
+		t.Fatalf("Presences len=%d, want %d", len(g.Presences), len(expectedPresences))
+	}
+
+	seenM := make(map[string]bool, len(expectedMembers))
+	for _, m := range g.Members {
+		if m == nil || m.User == nil {
+			t.Fatal("nil member in guild.Members")
+		}
+		wantNick, ok := expectedMembers[m.User.ID]
+		if !ok || m.Nick != wantNick {
+			t.Fatalf("member %s nick=%q, want %q (ok=%v)", m.User.ID, m.Nick, wantNick, ok)
+		}
+		if seenM[m.User.ID] {
+			t.Fatalf("duplicate member %s in guild.Members", m.User.ID)
+		}
+		seenM[m.User.ID] = true
+		cached, err := state.Member("g1", m.User.ID)
+		if err != nil || cached != m {
+			t.Fatalf("State.Member(%s) = %p, %v; want %p", m.User.ID, cached, err, m)
+		}
+	}
+
+	seenP := make(map[string]bool, len(expectedPresences))
+	for _, p := range g.Presences {
+		if p == nil || p.User == nil {
+			t.Fatal("nil presence in guild.Presences")
+		}
+		wantStatus, ok := expectedPresences[p.User.ID]
+		if !ok || p.Status != wantStatus {
+			t.Fatalf("presence %s status=%q, want %q (ok=%v)", p.User.ID, p.Status, wantStatus, ok)
+		}
+		if seenP[p.User.ID] {
+			t.Fatalf("duplicate presence %s in guild.Presences", p.User.ID)
+		}
+		seenP[p.User.ID] = true
+		cached, err := state.Presence("g1", p.User.ID)
+		if err != nil || cached != p {
+			t.Fatalf("State.Presence(%s) = %p, %v; want %p", p.User.ID, cached, err, p)
+		}
+	}
+}

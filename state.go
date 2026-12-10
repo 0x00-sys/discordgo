@@ -17,6 +17,7 @@ import (
 	"errors"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -63,13 +64,19 @@ type State struct {
 	TrackVoice            bool
 	TrackPresences        bool
 
-	guildMap   map[string]*Guild
+	guildCache map[string]*guildCache
 	channelMap map[string]*Channel
-	memberMap  map[string]map[string]*Member
 	// guildSlot remembers each guild's index in Guilds once there are at
 	// least guildSlotThreshold guilds. Guilds is exported and callers may
 	// reorder it, so an entry is only a hint and is checked before use.
 	guildSlot map[string]int
+
+	// External snapshot observation tracking for callers that lock State
+	// directly via State.RLock()/State.Lock()/State.RLocker().
+	externalReadObserved  atomic.Bool
+	externalWriteObserved atomic.Bool
+	externalEpoch         uint64
+	externalWriteEpoch    uint64
 }
 
 // NewState creates an empty state.
@@ -89,21 +96,9 @@ func NewState() *State {
 		TrackRoles:            true,
 		TrackVoice:            true,
 		TrackPresences:        true,
-		guildMap:              make(map[string]*Guild),
+		guildCache:            make(map[string]*guildCache),
 		channelMap:            make(map[string]*Channel),
-		memberMap:             make(map[string]map[string]*Member),
 	}
-}
-
-func (s *State) createMemberMap(guild *Guild) {
-	members := make(map[string]*Member)
-	for _, m := range guild.Members {
-		if m == nil || m.User == nil {
-			continue
-		}
-		members[m.User.ID] = m
-	}
-	s.memberMap[guild.ID] = members
 }
 
 func (s *State) guildForTracking(guild *Guild) *Guild {
@@ -258,7 +253,6 @@ func copyStageInstance(instance *StageInstance) *StageInstance {
 const guildSlotThreshold = 32
 
 func (s *State) replaceGuild(oldGuild, newGuild *Guild) {
-	s.guildMap[newGuild.ID] = newGuild
 	if i, ok := s.guildSlot[newGuild.ID]; ok && i < len(s.Guilds) {
 		if guild := s.Guilds[i]; guild == oldGuild || (guild != nil && guild.ID == newGuild.ID) {
 			s.Guilds[i] = newGuild
@@ -288,14 +282,13 @@ func (s *State) setGuildSlot(guildID string, i int) {
 }
 
 func (s *State) updateGuildMemberCount(guildID string, delta int) error {
-	guild, ok := s.guildMap[guildID]
+	gc, ok := s.guildCache[guildID]
 	if !ok {
 		return ErrStateNotFound
 	}
 
-	updated := *guild
-	updated.MemberCount += delta
-	s.replaceGuild(guild, &updated)
+	g := gc.ensureGuildWritableLocked(s)
+	g.MemberCount += delta
 	return nil
 }
 
@@ -315,9 +308,20 @@ func (s *State) guildAdd(guild *Guild, preserveCreateFields bool) error {
 	}
 	replaceChannels := guild.Channels != nil
 	replaceThreads := guild.Threads != nil
+	replaceStage := guild.StageInstances != nil
+	replaceScheduled := guild.GuildScheduledEvents != nil
+	replaceSoundboard := guild.SoundboardSounds != nil
 
-	s.Lock()
+	s.RWMutex.Lock()
 	defer s.Unlock()
+	s.syncExternalEpochLocked()
+
+	if s.guildCache == nil {
+		s.guildCache = make(map[string]*guildCache)
+	}
+	if s.channelMap == nil {
+		s.channelMap = make(map[string]*Channel)
+	}
 
 	// Update the channels to point to the right guild, adding them to the channelMap as we go
 	for _, c := range guild.Channels {
@@ -335,19 +339,10 @@ func (s *State) guildAdd(guild *Guild, preserveCreateFields bool) error {
 		s.channelMap[t.ID] = t
 	}
 
-	// If this guild contains a new member slice, we must regenerate the member map so the pointers stay valid
-	if s.TrackMembers {
-		if guild.Members != nil {
-			s.createMemberMap(guild)
-		} else if _, ok := s.memberMap[guild.ID]; !ok {
-			// Even if we have no new member slice, we still initialize the member map for this guild if it doesn't exist
-			s.memberMap[guild.ID] = make(map[string]*Member)
-		}
-	} else {
-		delete(s.memberMap, guild.ID)
-	}
+	if gc, ok := s.guildCache[guild.ID]; ok {
+		gc.observeExposureLocked(s)
+		g := gc.guild
 
-	if g, ok := s.guildMap[guild.ID]; ok {
 		if preserveCreateFields {
 			// GUILD_UPDATE carries a guild object without these
 			// GUILD_CREATE-only fields. Keep the cached session metadata.
@@ -362,21 +357,53 @@ func (s *State) guildAdd(guild *Guild, preserveCreateFields bool) error {
 		}
 		if guild.Roles == nil && s.TrackRoles {
 			guild.Roles = g.Roles
+		} else {
+			gc.ownedSlices &^= sliceOwnedRoles
+			gc.roles = nil
 		}
 		if guild.Emojis == nil && s.TrackEmojis {
 			guild.Emojis = g.Emojis
+		} else {
+			gc.ownedSlices &^= sliceOwnedEmojis
+			gc.emojis = nil
 		}
 		if guild.Stickers == nil && s.TrackStickers {
 			guild.Stickers = g.Stickers
 		}
 		if guild.Members == nil && s.TrackMembers {
 			guild.Members = g.Members
+			if gc.members == nil && !gc.membersDirty {
+				gc.rebuildMembers(guild.Members)
+			}
+		} else {
+			gc.ownedSlices &^= sliceOwnedMembers
+			gc.membersBacking = nil
+			gc.membersAppendable = false
+			if s.TrackMembers {
+				gc.rebuildMembers(guild.Members)
+			} else {
+				gc.members = nil
+				gc.membersDirty = false
+			}
 		}
 		if guild.Presences == nil && s.TrackPresences {
 			guild.Presences = g.Presences
+		} else {
+			gc.ownedSlices &^= sliceOwnedPresences
+			gc.presencesBacking = nil
+			gc.presencesAppendable = false
+			if s.TrackPresences {
+				gc.rebuildPresences(guild.Presences)
+			} else {
+				gc.presences = nil
+				gc.presencesDirty = false
+			}
 		}
 		if guild.Channels == nil && s.TrackChannels {
 			guild.Channels = g.Channels
+		} else {
+			gc.ownedSlices &^= sliceOwnedChannels
+			gc.channelSlot = nil
 		}
 		if guild.Threads == nil && s.TrackThreads {
 			guild.Threads = g.Threads
@@ -384,6 +411,8 @@ func (s *State) guildAdd(guild *Guild, preserveCreateFields bool) error {
 				for _, thread := range guild.Threads {
 					if thread != nil && (thread.Member != nil || thread.Members != nil) {
 						guild.Threads = threadsWithoutMembers(guild.Threads)
+						gc.ownedSlices &^= sliceOwnedThreads
+						gc.threadSlot = nil
 						for _, filtered := range guild.Threads {
 							if filtered != nil {
 								s.channelMap[filtered.ID] = filtered
@@ -393,19 +422,32 @@ func (s *State) guildAdd(guild *Guild, preserveCreateFields bool) error {
 					}
 				}
 			}
+		} else {
+			gc.ownedSlices &^= sliceOwnedThreads
+			gc.threadSlot = nil
 		}
 		if guild.VoiceStates == nil && s.TrackVoice {
 			guild.VoiceStates = g.VoiceStates
+		} else {
+			gc.ownedSlices &^= sliceOwnedVoiceStates
+			gc.voiceStates = nil
 		}
 		if guild.StageInstances == nil {
 			guild.StageInstances = g.StageInstances
+		} else if replaceStage {
+			gc.ownedSlices &^= sliceOwnedStageInstances
 		}
 		if guild.GuildScheduledEvents == nil {
 			guild.GuildScheduledEvents = g.GuildScheduledEvents
+		} else if replaceScheduled {
+			gc.ownedSlices &^= sliceOwnedScheduledEvents
 		}
 		if guild.SoundboardSounds == nil {
 			guild.SoundboardSounds = g.SoundboardSounds
+		} else if replaceSoundboard {
+			gc.ownedSlices &^= sliceOwnedSoundboardSounds
 		}
+
 		if replaceChannels {
 			for _, c := range g.Channels {
 				if c != nil {
@@ -444,13 +486,18 @@ func (s *State) guildAdd(guild *Guild, preserveCreateFields bool) error {
 				}
 			}
 		}
+		gc.guild = guild
+		gc.ownedEpoch = s.externalEpoch
+		gc.writeEpoch = s.externalWriteEpoch
+		gc.exposed.Store(false)
 		s.replaceGuild(g, guild)
 		return nil
 	}
 
+	gc := newGuildCache(guild, s.TrackMembers, s.TrackPresences, s.externalEpoch, s.externalWriteEpoch)
+	s.guildCache[guild.ID] = gc
 	s.setGuildSlot(guild.ID, len(s.Guilds))
 	s.Guilds = append(s.Guilds, guild)
-	s.guildMap[guild.ID] = guild
 
 	return nil
 }
@@ -465,19 +512,20 @@ func (s *State) GuildRemove(guild *Guild) error {
 		return ErrStateInvalidData
 	}
 
-	s.Lock()
+	s.RWMutex.Lock()
 	defer s.Unlock()
+	s.syncExternalEpochLocked()
 
 	// Fetch the guild under the write lock; a pointer obtained earlier
 	// could have been replaced by a concurrent update, leaking
 	// channelMap entries for channels added in between.
-	old, ok := s.guildMap[guild.ID]
+	gc, ok := s.guildCache[guild.ID]
 	if !ok {
 		return ErrStateNotFound
 	}
+	old := gc.guild
 
-	delete(s.guildMap, guild.ID)
-	delete(s.memberMap, guild.ID)
+	delete(s.guildCache, guild.ID)
 
 	for _, channel := range old.Channels {
 		if channel != nil {
@@ -519,29 +567,25 @@ func (s *State) Guild(guildID string) (*Guild, error) {
 		return nil, ErrNilState
 	}
 
-	s.RLock()
+	s.RWMutex.RLock()
 	defer s.RUnlock()
 
-	if g, ok := s.guildMap[guildID]; ok {
-		return g, nil
+	if gc, ok := s.guildCache[guildID]; ok {
+		if !gc.exposed.Load() {
+			gc.exposed.Store(true)
+		}
+		return gc.guild, nil
 	}
 
 	return nil, ErrStateNotFound
 }
 
 func (s *State) presenceAdd(guildID string, presence *Presence) error {
-	guild, ok := s.guildMap[guildID]
+	gc, ok := s.guildCache[guildID]
 	if !ok {
 		return ErrStateNotFound
 	}
-
-	updated := *guild
-	updated.Presences = append([]*Presence(nil), guild.Presences...)
-	if err := presenceAddToGuild(&updated, presence); err != nil {
-		return err
-	}
-	s.replaceGuild(guild, &updated)
-	return nil
+	return gc.addOrUpdatePresenceLocked(s, presence)
 }
 
 // presenceAddToGuild adds or merges a presence into a guild that was
@@ -662,7 +706,7 @@ func (s *State) PresenceAdd(guildID string, presence *Presence) error {
 		return ErrNilState
 	}
 
-	s.Lock()
+	s.RWMutex.Lock()
 	defer s.Unlock()
 
 	return s.presenceAdd(guildID, presence)
@@ -678,34 +722,14 @@ func (s *State) PresenceRemove(guildID string, presence *Presence) error {
 		return ErrStateInvalidData
 	}
 
-	s.Lock()
+	s.RWMutex.Lock()
 	defer s.Unlock()
 
-	// Fetch the guild under the write lock; a pointer obtained earlier
-	// could have been replaced by a concurrent update, losing this
-	// removal in an orphaned snapshot.
-	guild, ok := s.guildMap[guildID]
+	gc, ok := s.guildCache[guildID]
 	if !ok {
 		return ErrStateNotFound
 	}
-
-	updated := *guild
-	updated.Presences = append([]*Presence(nil), guild.Presences...)
-	for i, p := range updated.Presences {
-		if p == nil || p.User == nil {
-			continue
-		}
-
-		if p.User.ID == presence.User.ID {
-			copy(updated.Presences[i:], updated.Presences[i+1:])
-			updated.Presences[len(updated.Presences)-1] = nil
-			updated.Presences = updated.Presences[:len(updated.Presences)-1]
-			s.replaceGuild(guild, &updated)
-			return nil
-		}
-	}
-
-	return ErrStateNotFound
+	return gc.removePresenceLocked(s, presence.User.ID)
 }
 
 // Presence gets a presence by ID from a guild.
@@ -714,15 +738,22 @@ func (s *State) Presence(guildID, userID string) (*Presence, error) {
 		return nil, ErrNilState
 	}
 
-	s.RLock()
+	s.RWMutex.RLock()
 	defer s.RUnlock()
 
-	guild, ok := s.guildMap[guildID]
+	gc, ok := s.guildCache[guildID]
 	if !ok {
 		return nil, ErrStateNotFound
 	}
 
-	for _, p := range guild.Presences {
+	if gc.presences != nil && !gc.presencesDirty && !s.externalWriteObserved.Load() && gc.writeEpoch == s.externalWriteEpoch {
+		if entry, ok := gc.presences[userID]; ok {
+			return entry.presence, nil
+		}
+		return nil, ErrStateNotFound
+	}
+
+	for _, p := range gc.guild.Presences {
 		if p == nil || p.User == nil {
 			continue
 		}
@@ -738,21 +769,11 @@ func (s *State) Presence(guildID, userID string) (*Presence, error) {
 // TODO: Consider moving Guild state update methods onto *Guild.
 
 func (s *State) memberAdd(member *Member) error {
-	guild, ok := s.guildMap[member.GuildID]
+	gc, ok := s.guildCache[member.GuildID]
 	if !ok {
 		return ErrStateNotFound
 	}
-
-	members, ok := s.memberMap[member.GuildID]
-	if !ok {
-		return ErrStateNotFound
-	}
-
-	updated := *guild
-	updated.Members = append([]*Member(nil), guild.Members...)
-	memberAddToGuild(members, &updated, copyMember(member))
-	s.replaceGuild(guild, &updated)
-	return nil
+	return gc.addOrUpdateMemberLocked(s, copyMember(member))
 }
 
 // memberAddToGuild adds or replaces a member in the member map and in a
@@ -908,7 +929,7 @@ func (s *State) MemberAdd(member *Member) error {
 		return ErrStateInvalidData
 	}
 
-	s.Lock()
+	s.RWMutex.Lock()
 	defer s.Unlock()
 
 	return s.memberAdd(member)
@@ -924,44 +945,15 @@ func (s *State) MemberRemove(member *Member) error {
 		return ErrStateInvalidData
 	}
 
-	s.Lock()
+	s.RWMutex.Lock()
 	defer s.Unlock()
 
-	// Fetch the guild under the write lock; a pointer obtained earlier
-	// could have been replaced by a concurrent update, losing this
-	// removal in an orphaned snapshot.
-	guild, ok := s.guildMap[member.GuildID]
+	gc, ok := s.guildCache[member.GuildID]
 	if !ok {
 		return ErrStateNotFound
 	}
-
-	members, ok := s.memberMap[member.GuildID]
-	if !ok {
-		return ErrStateNotFound
-	}
-
-	_, ok = members[member.User.ID]
-	if !ok {
-		return ErrStateNotFound
-	}
-	delete(members, member.User.ID)
-
-	updated := *guild
-	updated.Members = append([]*Member(nil), guild.Members...)
-	for i, m := range updated.Members {
-		if m == nil || m.User == nil {
-			continue
-		}
-		if m.User.ID == member.User.ID {
-			copy(updated.Members[i:], updated.Members[i+1:])
-			updated.Members[len(updated.Members)-1] = nil
-			updated.Members = updated.Members[:len(updated.Members)-1]
-			s.replaceGuild(guild, &updated)
-			return nil
-		}
-	}
-
-	return ErrStateNotFound
+	_, err := gc.removeMemberLocked(s, member.User.ID)
+	return err
 }
 
 // Member gets a member by ID from a guild.
@@ -970,17 +962,16 @@ func (s *State) Member(guildID, userID string) (*Member, error) {
 		return nil, ErrNilState
 	}
 
-	s.RLock()
+	s.RWMutex.RLock()
 	defer s.RUnlock()
 
-	members, ok := s.memberMap[guildID]
+	gc, ok := s.guildCache[guildID]
 	if !ok {
 		return nil, ErrStateNotFound
 	}
 
-	m, ok := members[userID]
-	if ok {
-		return m, nil
+	if member, ok := gc.lookupMemberRLocked(s, userID); ok {
+		return member, nil
 	}
 
 	return nil, ErrStateNotFound
@@ -996,31 +987,14 @@ func (s *State) RoleAdd(guildID string, role *Role) error {
 		return ErrStateInvalidData
 	}
 
-	s.Lock()
+	s.RWMutex.Lock()
 	defer s.Unlock()
 
-	guild, ok := s.guildMap[guildID]
+	gc, ok := s.guildCache[guildID]
 	if !ok {
 		return ErrStateNotFound
 	}
-
-	roleCopy := *role
-	role = &roleCopy
-	updated := *guild
-	updated.Roles = append([]*Role(nil), guild.Roles...)
-	for i, r := range guild.Roles {
-		if r == nil {
-			continue
-		}
-		if r.ID == role.ID {
-			updated.Roles[i] = role
-			s.replaceGuild(guild, &updated)
-			return nil
-		}
-	}
-
-	updated.Roles = append(updated.Roles, role)
-	s.replaceGuild(guild, &updated)
+	gc.addOrUpdateRoleLocked(s, role)
 	return nil
 }
 
@@ -1030,30 +1004,14 @@ func (s *State) RoleRemove(guildID, roleID string) error {
 		return ErrNilState
 	}
 
-	s.Lock()
+	s.RWMutex.Lock()
 	defer s.Unlock()
 
-	guild, ok := s.guildMap[guildID]
+	gc, ok := s.guildCache[guildID]
 	if !ok {
 		return ErrStateNotFound
 	}
-
-	updated := *guild
-	updated.Roles = append([]*Role(nil), guild.Roles...)
-	for i, r := range guild.Roles {
-		if r == nil {
-			continue
-		}
-		if r.ID == roleID {
-			copy(updated.Roles[i:], updated.Roles[i+1:])
-			updated.Roles[len(updated.Roles)-1] = nil
-			updated.Roles = updated.Roles[:len(updated.Roles)-1]
-			s.replaceGuild(guild, &updated)
-			return nil
-		}
-	}
-
-	return ErrStateNotFound
+	return gc.removeRoleLocked(s, roleID)
 }
 
 // Role gets a role by ID from a guild.
@@ -1062,15 +1020,22 @@ func (s *State) Role(guildID, roleID string) (*Role, error) {
 		return nil, ErrNilState
 	}
 
-	guild, err := s.Guild(guildID)
-	if err != nil {
-		return nil, err
-	}
-
-	s.RLock()
+	s.RWMutex.RLock()
 	defer s.RUnlock()
 
-	for _, r := range guild.Roles {
+	gc, ok := s.guildCache[guildID]
+	if !ok {
+		return nil, ErrStateNotFound
+	}
+
+	if gc.roles != nil && !s.externalWriteObserved.Load() && gc.writeEpoch == s.externalWriteEpoch {
+		if entry, ok := gc.roles[roleID]; ok {
+			return entry.role, nil
+		}
+		return nil, ErrStateNotFound
+	}
+
+	for _, r := range gc.guild.Roles {
 		if r == nil {
 			continue
 		}
@@ -1087,26 +1052,23 @@ func (s *State) guildSoundboardSoundAdd(sound *SoundboardSound) (*SoundboardSoun
 		return nil, ErrStateInvalidData
 	}
 
-	s.Lock()
+	s.RWMutex.Lock()
 	defer s.Unlock()
 
-	guild, ok := s.guildMap[sound.GuildID]
+	gc, ok := s.guildCache[sound.GuildID]
 	if !ok {
 		return nil, nil
 	}
 
-	updated := *guild
-	updated.SoundboardSounds = append([]*SoundboardSound(nil), guild.SoundboardSounds...)
-	for i, cached := range guild.SoundboardSounds {
+	sounds := gc.ensureSoundboardSoundsWritableLocked(s)
+	for i, cached := range sounds {
 		if cached != nil && cached.SoundID == sound.SoundID {
-			updated.SoundboardSounds[i] = copySoundboardSound(sound)
-			s.replaceGuild(guild, &updated)
+			sounds[i] = copySoundboardSound(sound)
 			return copySoundboardSound(cached), nil
 		}
 	}
 
-	updated.SoundboardSounds = append(updated.SoundboardSounds, copySoundboardSound(sound))
-	s.replaceGuild(guild, &updated)
+	gc.guild.SoundboardSounds = append(sounds, copySoundboardSound(sound))
 	return nil, nil
 }
 
@@ -1115,26 +1077,23 @@ func (s *State) guildStageInstanceAdd(instance *StageInstance) (*StageInstance, 
 		return nil, ErrStateInvalidData
 	}
 
-	s.Lock()
+	s.RWMutex.Lock()
 	defer s.Unlock()
 
-	guild, ok := s.guildMap[instance.GuildID]
+	gc, ok := s.guildCache[instance.GuildID]
 	if !ok {
 		return nil, ErrStateNotFound
 	}
 
-	updated := *guild
-	updated.StageInstances = append([]*StageInstance(nil), guild.StageInstances...)
-	for i, cached := range guild.StageInstances {
+	instances := gc.ensureStageInstancesWritableLocked(s)
+	for i, cached := range instances {
 		if cached != nil && cached.ID == instance.ID {
-			updated.StageInstances[i] = copyStageInstance(instance)
-			s.replaceGuild(guild, &updated)
+			instances[i] = copyStageInstance(instance)
 			return copyStageInstance(cached), nil
 		}
 	}
 
-	updated.StageInstances = append(updated.StageInstances, copyStageInstance(instance))
-	s.replaceGuild(guild, &updated)
+	gc.guild.StageInstances = append(instances, copyStageInstance(instance))
 	return nil, nil
 }
 
@@ -1143,22 +1102,20 @@ func (s *State) guildStageInstanceRemove(guildID, instanceID string) (*StageInst
 		return nil, ErrStateInvalidData
 	}
 
-	s.Lock()
+	s.RWMutex.Lock()
 	defer s.Unlock()
 
-	guild, ok := s.guildMap[guildID]
+	gc, ok := s.guildCache[guildID]
 	if !ok {
 		return nil, ErrStateNotFound
 	}
 
-	updated := *guild
-	updated.StageInstances = append([]*StageInstance(nil), guild.StageInstances...)
-	for i, instance := range guild.StageInstances {
+	for i, instance := range gc.guild.StageInstances {
 		if instance != nil && instance.ID == instanceID {
-			copy(updated.StageInstances[i:], updated.StageInstances[i+1:])
-			updated.StageInstances[len(updated.StageInstances)-1] = nil
-			updated.StageInstances = updated.StageInstances[:len(updated.StageInstances)-1]
-			s.replaceGuild(guild, &updated)
+			instances := gc.ensureStageInstancesWritableLocked(s)
+			copy(instances[i:], instances[i+1:])
+			instances[len(instances)-1] = nil
+			gc.guild.StageInstances = instances[:len(instances)-1]
 			return copyStageInstance(instance), nil
 		}
 	}
@@ -1171,25 +1128,23 @@ func (s *State) guildSoundboardSoundRemove(guildID, soundID string) (*Soundboard
 		return nil, ErrStateInvalidData
 	}
 
-	s.Lock()
+	s.RWMutex.Lock()
 	defer s.Unlock()
 
-	guild, ok := s.guildMap[guildID]
+	gc, ok := s.guildCache[guildID]
 	if !ok {
 		return nil, nil
 	}
 
-	for i, sound := range guild.SoundboardSounds {
+	for i, sound := range gc.guild.SoundboardSounds {
 		if sound == nil || sound.SoundID != soundID {
 			continue
 		}
 
-		updated := *guild
-		updated.SoundboardSounds = append([]*SoundboardSound(nil), guild.SoundboardSounds...)
-		copy(updated.SoundboardSounds[i:], updated.SoundboardSounds[i+1:])
-		updated.SoundboardSounds[len(updated.SoundboardSounds)-1] = nil
-		updated.SoundboardSounds = updated.SoundboardSounds[:len(updated.SoundboardSounds)-1]
-		s.replaceGuild(guild, &updated)
+		sounds := gc.ensureSoundboardSoundsWritableLocked(s)
+		copy(sounds[i:], sounds[i+1:])
+		sounds[len(sounds)-1] = nil
+		gc.guild.SoundboardSounds = sounds[:len(sounds)-1]
 		return copySoundboardSound(sound), nil
 	}
 
@@ -1209,17 +1164,17 @@ func (s *State) guildSoundboardSoundsReplace(guildID string, sounds []*Soundboar
 		copied[i] = copySoundboardSound(sound)
 	}
 
-	s.Lock()
+	s.RWMutex.Lock()
 	defer s.Unlock()
 
-	guild, ok := s.guildMap[guildID]
+	gc, ok := s.guildCache[guildID]
 	if !ok {
 		return nil
 	}
 
-	updated := *guild
-	updated.SoundboardSounds = copied
-	s.replaceGuild(guild, &updated)
+	g := gc.ensureGuildWritableLocked(s)
+	g.SoundboardSounds = copied
+	gc.ownedSlices |= sliceOwnedSoundboardSounds
 	return nil
 }
 
@@ -1228,30 +1183,27 @@ func (s *State) guildScheduledEventAdd(event *GuildScheduledEvent, preserveUserC
 		return nil, ErrStateInvalidData
 	}
 
-	s.Lock()
+	s.RWMutex.Lock()
 	defer s.Unlock()
 
-	guild, ok := s.guildMap[event.GuildID]
+	gc, ok := s.guildCache[event.GuildID]
 	if !ok {
 		return nil, ErrStateNotFound
 	}
 
-	updated := *guild
-	updated.GuildScheduledEvents = append([]*GuildScheduledEvent(nil), guild.GuildScheduledEvents...)
-	for i, cached := range guild.GuildScheduledEvents {
+	events := gc.ensureScheduledEventsWritableLocked(s)
+	for i, cached := range events {
 		if cached != nil && cached.ID == event.ID {
 			copied := copyGuildScheduledEvent(event)
 			if preserveUserCount {
 				copied.UserCount = cached.UserCount
 			}
-			updated.GuildScheduledEvents[i] = copied
-			s.replaceGuild(guild, &updated)
+			events[i] = copied
 			return copyGuildScheduledEvent(cached), nil
 		}
 	}
 
-	updated.GuildScheduledEvents = append(updated.GuildScheduledEvents, copyGuildScheduledEvent(event))
-	s.replaceGuild(guild, &updated)
+	gc.guild.GuildScheduledEvents = append(events, copyGuildScheduledEvent(event))
 	return nil, nil
 }
 
@@ -1260,22 +1212,20 @@ func (s *State) guildScheduledEventRemove(guildID, eventID string) (*GuildSchedu
 		return nil, ErrStateInvalidData
 	}
 
-	s.Lock()
+	s.RWMutex.Lock()
 	defer s.Unlock()
 
-	guild, ok := s.guildMap[guildID]
+	gc, ok := s.guildCache[guildID]
 	if !ok {
 		return nil, ErrStateNotFound
 	}
 
-	updated := *guild
-	updated.GuildScheduledEvents = append([]*GuildScheduledEvent(nil), guild.GuildScheduledEvents...)
-	for i, event := range guild.GuildScheduledEvents {
+	for i, event := range gc.guild.GuildScheduledEvents {
 		if event != nil && event.ID == eventID {
-			copy(updated.GuildScheduledEvents[i:], updated.GuildScheduledEvents[i+1:])
-			updated.GuildScheduledEvents[len(updated.GuildScheduledEvents)-1] = nil
-			updated.GuildScheduledEvents = updated.GuildScheduledEvents[:len(updated.GuildScheduledEvents)-1]
-			s.replaceGuild(guild, &updated)
+			events := gc.ensureScheduledEventsWritableLocked(s)
+			copy(events[i:], events[i+1:])
+			events[len(events)-1] = nil
+			gc.guild.GuildScheduledEvents = events[:len(events)-1]
 			return copyGuildScheduledEvent(event), nil
 		}
 	}
@@ -1288,28 +1238,26 @@ func (s *State) updateGuildScheduledEventUserCount(guildID, eventID string, delt
 		return ErrStateInvalidData
 	}
 
-	s.Lock()
+	s.RWMutex.Lock()
 	defer s.Unlock()
 
-	guild, ok := s.guildMap[guildID]
+	gc, ok := s.guildCache[guildID]
 	if !ok {
 		return nil
 	}
 
-	for i, event := range guild.GuildScheduledEvents {
+	for i, event := range gc.guild.GuildScheduledEvents {
 		if event == nil || event.ID != eventID {
 			continue
 		}
 
-		updated := *guild
-		updated.GuildScheduledEvents = append([]*GuildScheduledEvent(nil), guild.GuildScheduledEvents...)
+		events := gc.ensureScheduledEventsWritableLocked(s)
 		updatedEvent := copyGuildScheduledEvent(event)
 		updatedEvent.UserCount += delta
 		if updatedEvent.UserCount < 0 {
 			updatedEvent.UserCount = 0
 		}
-		updated.GuildScheduledEvents[i] = updatedEvent
-		s.replaceGuild(guild, &updated)
+		events[i] = updatedEvent
 		return nil
 	}
 
@@ -1320,7 +1268,7 @@ func (s *State) replaceChannel(oldChannel, newChannel *Channel) {
 	// Guild channels carry their guild ID; go straight to that guild and
 	// only fall back to the full scan when the channel is not found there.
 	if newChannel.GuildID != "" {
-		if guild, ok := s.guildMap[newChannel.GuildID]; ok && guild != nil && s.replaceChannelInGuild(guild, oldChannel, newChannel) {
+		if gc, ok := s.guildCache[newChannel.GuildID]; ok && gc.replaceChannelLocked(s, oldChannel, newChannel) {
 			return
 		}
 	}
@@ -1336,32 +1284,10 @@ func (s *State) replaceChannel(oldChannel, newChannel *Channel) {
 		if guild == nil {
 			continue
 		}
-		if s.replaceChannelInGuild(guild, oldChannel, newChannel) {
+		if gc, ok := s.guildCache[guild.ID]; ok && gc.replaceChannelLocked(s, oldChannel, newChannel) {
 			return
 		}
 	}
-}
-
-func (s *State) replaceChannelInGuild(guild *Guild, oldChannel, newChannel *Channel) bool {
-	for i, channel := range guild.Channels {
-		if channel == oldChannel || (channel != nil && channel.ID == newChannel.ID) {
-			updated := *guild
-			updated.Channels = append([]*Channel(nil), guild.Channels...)
-			updated.Channels[i] = newChannel
-			s.replaceGuild(guild, &updated)
-			return true
-		}
-	}
-	for i, thread := range guild.Threads {
-		if thread == oldChannel || (thread != nil && thread.ID == newChannel.ID) {
-			updated := *guild
-			updated.Threads = append([]*Channel(nil), guild.Threads...)
-			updated.Threads[i] = newChannel
-			s.replaceGuild(guild, &updated)
-			return true
-		}
-	}
-	return false
 }
 
 // ChannelAdd adds a channel to the current world state, or
@@ -1376,7 +1302,7 @@ func (s *State) ChannelAdd(channel *Channel) error {
 		return ErrStateInvalidData
 	}
 
-	s.Lock()
+	s.RWMutex.Lock()
 	defer s.Unlock()
 	if channel.IsThread() && !s.TrackThreadMembers {
 		channel = threadWithoutMembers(channel)
@@ -1418,22 +1344,30 @@ func (s *State) ChannelAdd(channel *Channel) error {
 		return nil
 	}
 
-	guild, ok := s.guildMap[channel.GuildID]
+	gc, ok := s.guildCache[channel.GuildID]
 	if !ok {
 		return ErrStateNotFound
 	}
 
-	updated := *guild
 	if channel.IsThread() {
-		updated.Threads = append([]*Channel(nil), guild.Threads...)
-		updated.Threads = append(updated.Threads, channel)
+		threads := gc.ensureThreadsWritableLocked(s)
+		slot := len(threads)
+		threads = append(threads, channel)
+		gc.guild.Threads = threads
+		if gc.threadSlot != nil {
+			gc.threadSlot[channel.ID] = slot
+		}
 	} else {
-		updated.Channels = append([]*Channel(nil), guild.Channels...)
-		updated.Channels = append(updated.Channels, channel)
+		channels := gc.ensureChannelsWritableLocked(s)
+		slot := len(channels)
+		channels = append(channels, channel)
+		gc.guild.Channels = channels
+		if gc.channelSlot != nil {
+			gc.channelSlot[channel.ID] = slot
+		}
 	}
 
 	s.channelMap[channel.ID] = channel
-	s.replaceGuild(guild, &updated)
 
 	return nil
 }
@@ -1447,7 +1381,7 @@ func (s *State) ChannelRemove(channel *Channel) error {
 		return ErrStateInvalidData
 	}
 
-	s.Lock()
+	s.RWMutex.Lock()
 	defer s.Unlock()
 
 	cached, ok := s.channelMap[channel.ID]
@@ -1468,53 +1402,108 @@ func (s *State) ChannelRemove(channel *Channel) error {
 		return nil
 	}
 
-	guild, ok := s.guildMap[cached.GuildID]
+	gc, ok := s.guildCache[cached.GuildID]
 	if !ok {
 		return ErrStateNotFound
 	}
 
-	updated := *guild
+	gc.beginOpLocked(s)
+	defer gc.endOpLocked()
+
 	if cached.IsThread() {
-		updated.Threads = append([]*Channel(nil), guild.Threads...)
-		for i, t := range guild.Threads {
-			if t != nil && t.ID == channel.ID {
-				copy(updated.Threads[i:], updated.Threads[i+1:])
-				updated.Threads[len(updated.Threads)-1] = nil
-				updated.Threads = updated.Threads[:len(updated.Threads)-1]
-				break
+		threads := gc.ensureThreadsWritableLocked(s)
+		slot := -1
+		if gc.threadSlot != nil {
+			if idx, ok := gc.threadSlot[channel.ID]; ok && idx >= 0 && idx < len(threads) && threads[idx] != nil && threads[idx].ID == channel.ID {
+				slot = idx
+			}
+		}
+		if slot < 0 {
+			for i, t := range threads {
+				if t != nil && t.ID == channel.ID {
+					slot = i
+					break
+				}
+			}
+		}
+		if slot >= 0 {
+			copy(threads[slot:], threads[slot+1:])
+			threads[len(threads)-1] = nil
+			threads = threads[:len(threads)-1]
+			gc.guild.Threads = threads
+			if gc.threadSlot != nil {
+				delete(gc.threadSlot, channel.ID)
+				for i := slot; i < len(threads); i++ {
+					if t := threads[i]; t != nil {
+						gc.threadSlot[t.ID] = i
+					}
+				}
 			}
 		}
 	} else {
-		updated.Channels = append([]*Channel(nil), guild.Channels...)
-		for i, c := range guild.Channels {
-			if c != nil && c.ID == channel.ID {
-				copy(updated.Channels[i:], updated.Channels[i+1:])
-				updated.Channels[len(updated.Channels)-1] = nil
-				updated.Channels = updated.Channels[:len(updated.Channels)-1]
-				break
+		channels := gc.ensureChannelsWritableLocked(s)
+		slot := -1
+		if gc.channelSlot != nil {
+			if idx, ok := gc.channelSlot[channel.ID]; ok && idx >= 0 && idx < len(channels) && channels[idx] != nil && channels[idx].ID == channel.ID {
+				slot = idx
 			}
 		}
-		s.removeChildThreads(&updated, cached.ID)
+		if slot < 0 {
+			for i, c := range channels {
+				if c != nil && c.ID == channel.ID {
+					slot = i
+					break
+				}
+			}
+		}
+		if slot >= 0 {
+			copy(channels[slot:], channels[slot+1:])
+			channels[len(channels)-1] = nil
+			channels = channels[:len(channels)-1]
+			gc.guild.Channels = channels
+			if gc.channelSlot != nil {
+				delete(gc.channelSlot, channel.ID)
+				for i := slot; i < len(channels); i++ {
+					if c := channels[i]; c != nil {
+						gc.channelSlot[c.ID] = i
+					}
+				}
+			}
+		}
+		s.removeChildThreadsFromCache(gc, cached.ID)
 	}
 
 	delete(s.channelMap, channel.ID)
-	s.replaceGuild(guild, &updated)
 
 	return nil
 }
 
-// removeChildThreads requires the state write lock and a private guild copy.
-func (s *State) removeChildThreads(guild *Guild, parentID string) {
-	// Drop both cache references, including messages retained by the threads.
-	threads := guild.Threads
-	guild.Threads = make([]*Channel, 0, len(threads))
+// removeChildThreadsFromCache removes child threads of parentID from gc.
+// Requires State.RWMutex.Lock().
+func (s *State) removeChildThreadsFromCache(gc *guildCache, parentID string) {
+	g := gc.ensureGuildWritableLocked(s)
+	threads := g.Threads
+	hasChild := false
+	for _, thread := range threads {
+		if thread != nil && thread.ParentID == parentID {
+			hasChild = true
+			break
+		}
+	}
+	if !hasChild {
+		return
+	}
+	filtered := make([]*Channel, 0, len(threads))
 	for _, thread := range threads {
 		if thread != nil && thread.ParentID == parentID {
 			delete(s.channelMap, thread.ID)
 			continue
 		}
-		guild.Threads = append(guild.Threads, thread)
+		filtered = append(filtered, thread)
 	}
+	g.Threads = filtered
+	gc.ownedSlices |= sliceOwnedThreads
+	gc.threadSlot = nil
 }
 
 func replaceThreadInGuild(guild *Guild, oldThread, newThread *Channel) bool {
@@ -1549,10 +1538,10 @@ func (s *State) ThreadListSync(tls *ThreadListSync) error {
 		}
 	}
 
-	s.Lock()
+	s.RWMutex.Lock()
 	defer s.Unlock()
 
-	guild, ok := s.guildMap[tls.GuildID]
+	gc, ok := s.guildCache[tls.GuildID]
 	if !ok {
 		return ErrStateNotFound
 	}
@@ -1560,11 +1549,13 @@ func (s *State) ThreadListSync(tls *ThreadListSync) error {
 	// This algorithm filters out archived or
 	// threads which are children of channels in channelIDs
 	// and then it adds all synced threads to guild threads and cache
-	updated := *guild
-	updated.Threads = append([]*Channel(nil), guild.Threads...)
-	updated.Threads = updated.Threads[:0]
+	g := gc.beginOpLocked(s)
+	defer gc.endOpLocked()
+	oldThreads := g.Threads
+	threads := gc.ensureThreadsWritableLocked(s)
+	kept := threads[:0]
 outer:
-	for _, t := range guild.Threads {
+	for _, t := range oldThreads {
 		if t == nil {
 			continue
 		}
@@ -1576,7 +1567,7 @@ outer:
 					continue outer
 				}
 			}
-			updated.Threads = append(updated.Threads, t)
+			kept = append(kept, t)
 		} else {
 			delete(s.channelMap, t.ID)
 		}
@@ -1588,8 +1579,9 @@ outer:
 			t = threadWithoutMembers(t)
 		}
 		s.channelMap[t.ID] = t
-		updated.Threads = append(updated.Threads, t)
+		kept = append(kept, t)
 	}
+	g.Threads = kept
 
 	if s.TrackThreadMembers {
 		for _, m := range tls.Members {
@@ -1600,18 +1592,17 @@ outer:
 				copied := *c
 				copied.Member = m
 				s.channelMap[m.ID] = &copied
-				replaceThreadInGuild(&updated, c, &copied)
+				replaceThreadInGuild(g, c, &copied)
 			}
 		}
 	}
-	if len(updated.Threads) < len(guild.Threads) {
-		threadSlots := updated.Threads[:len(guild.Threads)]
-		for i := len(updated.Threads); i < len(threadSlots); i++ {
+	if len(g.Threads) < len(threads) {
+		threadSlots := g.Threads[:len(threads)]
+		for i := len(g.Threads); i < len(threadSlots); i++ {
 			threadSlots[i] = nil
 		}
 	}
-
-	s.replaceGuild(guild, &updated)
+	gc.threadSlot = nil
 	return nil
 }
 
@@ -1633,7 +1624,7 @@ func (s *State) ThreadMembersUpdate(tmu *ThreadMembersUpdate) error {
 		}
 	}
 
-	s.Lock()
+	s.RWMutex.Lock()
 	defer s.Unlock()
 
 	thread, ok := s.channelMap[tmu.ID]
@@ -1709,7 +1700,7 @@ func (s *State) ThreadMemberUpdate(mu *ThreadMemberUpdate) error {
 		return ErrStateInvalidData
 	}
 
-	s.Lock()
+	s.RWMutex.Lock()
 	defer s.Unlock()
 
 	thread, ok := s.channelMap[mu.ID]
@@ -1729,7 +1720,7 @@ func (s *State) Channel(channelID string) (*Channel, error) {
 		return nil, ErrNilState
 	}
 
-	s.RLock()
+	s.RWMutex.RLock()
 	defer s.RUnlock()
 
 	if c, ok := s.channelMap[channelID]; ok {
@@ -1745,15 +1736,22 @@ func (s *State) Emoji(guildID, emojiID string) (*Emoji, error) {
 		return nil, ErrNilState
 	}
 
-	guild, err := s.Guild(guildID)
-	if err != nil {
-		return nil, err
-	}
-
-	s.RLock()
+	s.RWMutex.RLock()
 	defer s.RUnlock()
 
-	for _, e := range guild.Emojis {
+	gc, ok := s.guildCache[guildID]
+	if !ok {
+		return nil, ErrStateNotFound
+	}
+
+	if gc.emojis != nil && !s.externalWriteObserved.Load() && gc.writeEpoch == s.externalWriteEpoch {
+		if entry, ok := gc.emojis[emojiID]; ok {
+			return entry.emoji, nil
+		}
+		return nil, ErrStateNotFound
+	}
+
+	for _, e := range gc.guild.Emojis {
 		if e != nil && e.ID == emojiID {
 			return e, nil
 		}
@@ -1772,21 +1770,14 @@ func (s *State) EmojiAdd(guildID string, emoji *Emoji) error {
 		return ErrStateInvalidData
 	}
 
-	s.Lock()
+	s.RWMutex.Lock()
 	defer s.Unlock()
 
-	// Fetch the guild under the write lock; a pointer obtained earlier
-	// could have been replaced by a concurrent update, losing this
-	// change in an orphaned snapshot.
-	guild, ok := s.guildMap[guildID]
+	gc, ok := s.guildCache[guildID]
 	if !ok {
 		return ErrStateNotFound
 	}
-
-	updated := *guild
-	updated.Emojis = append([]*Emoji(nil), guild.Emojis...)
-	emojiAddToGuild(&updated, emoji)
-	s.replaceGuild(guild, &updated)
+	gc.addOrUpdateEmojiLocked(s, emoji)
 	return nil
 }
 
@@ -1816,21 +1807,19 @@ func (s *State) EmojisAdd(guildID string, emojis []*Emoji) error {
 		}
 	}
 
-	s.Lock()
+	s.RWMutex.Lock()
 	defer s.Unlock()
 
-	guild, ok := s.guildMap[guildID]
+	gc, ok := s.guildCache[guildID]
 	if !ok {
 		return ErrStateNotFound
 	}
 
-	// Copy the guild once for the whole batch.
-	updated := *guild
-	updated.Emojis = append([]*Emoji(nil), guild.Emojis...)
+	gc.beginOpLocked(s)
+	defer gc.endOpLocked()
 	for _, e := range emojis {
-		emojiAddToGuild(&updated, e)
+		gc.addOrUpdateEmojiLocked(s, e)
 	}
-	s.replaceGuild(guild, &updated)
 	return nil
 }
 
@@ -1840,7 +1829,7 @@ func (s *State) channelLastMessageIDUpdate(channelID, messageID string, threadCr
 	if messageID == "" {
 		return
 	}
-	s.Lock()
+	s.RWMutex.Lock()
 	defer s.Unlock()
 	channel, ok := s.channelMap[channelID]
 	if !ok {
@@ -1871,7 +1860,7 @@ func (s *State) MessageAdd(message *Message) error {
 		return ErrStateInvalidData
 	}
 
-	s.Lock()
+	s.RWMutex.Lock()
 	defer s.Unlock()
 	if s.MaxMessageCount < 0 {
 		return ErrStateInvalidData
@@ -2106,7 +2095,7 @@ func (s *State) messageUpdate(update *MessageUpdate) error {
 		return err
 	}
 
-	s.Lock()
+	s.RWMutex.Lock()
 	defer s.Unlock()
 	if s.MaxMessageCount < 0 {
 		return ErrStateInvalidData
@@ -2163,7 +2152,7 @@ func (s *State) MessageRemove(message *Message) error {
 
 // messageRemoveByID removes a message by channelID and messageID from the world state.
 func (s *State) messageRemoveByID(channelID, messageID string) error {
-	s.Lock()
+	s.RWMutex.Lock()
 	defer s.Unlock()
 
 	// Fetch the channel under the write lock; a pointer obtained
@@ -2198,7 +2187,7 @@ func (s *State) messagePollVoteUpdate(channelID, messageID, userID string, answe
 		return ErrStateInvalidData
 	}
 
-	s.Lock()
+	s.RWMutex.Lock()
 	defer s.Unlock()
 
 	channel, ok := s.channelMap[channelID]
@@ -2310,7 +2299,7 @@ func (s *State) messageReactionUpdate(reaction *MessageReaction, kind messageRea
 		return ErrStateInvalidData
 	}
 
-	s.Lock()
+	s.RWMutex.Lock()
 	defer s.Unlock()
 
 	channel, ok := s.channelMap[reaction.ChannelID]
@@ -2520,7 +2509,7 @@ func (s *State) fillMessageGuildID(message *Message) {
 		return
 	}
 
-	s.RLock()
+	s.RWMutex.RLock()
 	defer s.RUnlock()
 
 	if channel, ok := s.channelMap[message.ChannelID]; ok && channel != nil {
@@ -2529,44 +2518,14 @@ func (s *State) fillMessageGuildID(message *Message) {
 }
 
 func (s *State) voiceStateUpdate(update *VoiceStateUpdate) error {
-	s.Lock()
+	s.RWMutex.Lock()
 	defer s.Unlock()
 
-	// Fetch the guild under the write lock; a pointer obtained earlier
-	// could have been replaced by a concurrent update, losing this
-	// change in an orphaned snapshot.
-	guild, ok := s.guildMap[update.GuildID]
+	gc, ok := s.guildCache[update.GuildID]
 	if !ok {
 		return ErrStateNotFound
 	}
-
-	updated := *guild
-	updated.VoiceStates = append([]*VoiceState(nil), guild.VoiceStates...)
-
-	// Handle Leaving Channel
-	if update.ChannelID == "" {
-		for i, state := range updated.VoiceStates {
-			if state != nil && state.UserID == update.UserID {
-				copy(updated.VoiceStates[i:], updated.VoiceStates[i+1:])
-				updated.VoiceStates[len(updated.VoiceStates)-1] = nil
-				updated.VoiceStates = updated.VoiceStates[:len(updated.VoiceStates)-1]
-				s.replaceGuild(guild, &updated)
-				return nil
-			}
-		}
-	} else {
-		for i, state := range updated.VoiceStates {
-			if state != nil && state.UserID == update.UserID {
-				updated.VoiceStates[i] = update.VoiceState
-				s.replaceGuild(guild, &updated)
-				return nil
-			}
-		}
-
-		updated.VoiceStates = append(updated.VoiceStates, update.VoiceState)
-		s.replaceGuild(guild, &updated)
-	}
-
+	gc.updateVoiceStateLocked(s, update)
 	return nil
 }
 
@@ -2576,15 +2535,22 @@ func (s *State) VoiceState(guildID, userID string) (*VoiceState, error) {
 		return nil, ErrNilState
 	}
 
-	s.RLock()
+	s.RWMutex.RLock()
 	defer s.RUnlock()
 
-	guild, ok := s.guildMap[guildID]
+	gc, ok := s.guildCache[guildID]
 	if !ok {
 		return nil, ErrStateNotFound
 	}
 
-	for _, state := range guild.VoiceStates {
+	if gc.voiceStates != nil && !s.externalWriteObserved.Load() && gc.writeEpoch == s.externalWriteEpoch {
+		if entry, ok := gc.voiceStates[userID]; ok {
+			return entry.state, nil
+		}
+		return nil, ErrStateNotFound
+	}
+
+	for _, state := range gc.guild.VoiceStates {
 		if state != nil && state.UserID == userID {
 			return state, nil
 		}
@@ -2604,7 +2570,7 @@ func (s *State) Message(channelID, messageID string) (*Message, error) {
 		return nil, err
 	}
 
-	s.RLock()
+	s.RWMutex.RLock()
 	defer s.RUnlock()
 
 	for _, m := range c.Messages {
@@ -2622,12 +2588,12 @@ func (s *State) onReady(se *Session, r *Ready) (err error) {
 		return ErrNilState
 	}
 
-	s.Lock()
+	s.RWMutex.Lock()
 	defer s.Unlock()
+	s.syncExternalEpochLocked()
 
-	s.guildMap = make(map[string]*Guild, len(r.Guilds))
+	s.guildCache = make(map[string]*guildCache, len(r.Guilds))
 	s.channelMap = make(map[string]*Channel)
-	s.memberMap = make(map[string]map[string]*Member, len(r.Guilds))
 	s.guildSlot = nil
 
 	// We must track at least the current user for Voice, even
@@ -2664,15 +2630,10 @@ func (s *State) onReady(se *Session, r *Ready) (err error) {
 		if g == nil {
 			continue
 		}
-		s.guildMap[g.ID] = g
+		s.guildCache[g.ID] = newGuildCache(g, s.TrackMembers, s.TrackPresences, s.externalEpoch, s.externalWriteEpoch)
 		if _, ok := s.guildSlot[g.ID]; !ok {
 			// Keep the first index, which is the one replaceGuild's scan finds.
 			s.setGuildSlot(g.ID, i)
-		}
-		if s.TrackMembers {
-			s.createMemberMap(g)
-		} else {
-			delete(s.memberMap, g.ID)
 		}
 
 		for _, c := range g.Channels {
@@ -2739,29 +2700,32 @@ func (s *State) OnInterface(se *Session, i interface{}) (err error) {
 			return ErrStateInvalidData
 		}
 
-		var old *Guild
-		old, err = s.Guild(t.ID)
-		if err == nil {
-			oldCopy := *old
-			t.BeforeDelete = &oldCopy
-		}
-
 		if t.Unavailable {
 			// An unavailable delete carries only {ID, Unavailable};
 			// merging it through GuildAdd would zero every other field
 			// of the cached guild. Keep the cached data and only flag
 			// the guild as unavailable.
-			s.Lock()
-			if guild, ok := s.guildMap[t.ID]; ok {
-				updated := *guild
-				updated.Unavailable = true
-				s.replaceGuild(guild, &updated)
+			s.RWMutex.Lock()
+			if gc, ok := s.guildCache[t.ID]; ok {
+				oldCopy := *gc.guild
+				t.BeforeDelete = &oldCopy
+				// t.BeforeDelete retains slice headers from gc.guild, so
+				// treat the current guild and its slices as externally exposed.
+				gc.exposed.Store(true)
+				g := gc.ensureGuildWritableLocked(s)
+				g.Unavailable = true
 				s.Unlock()
 			} else {
 				s.Unlock()
 				err = s.GuildAdd(t.Guild)
 			}
 		} else {
+			var old *Guild
+			old, err = s.Guild(t.ID)
+			if err == nil {
+				oldCopy := *old
+				t.BeforeDelete = &oldCopy
+			}
 			err = s.GuildRemove(t.Guild)
 		}
 	case *GuildMemberAdd:
@@ -2774,18 +2738,22 @@ func (s *State) OnInterface(se *Session, i interface{}) (err error) {
 
 		// Discord can send this event for an existing guild member. Keep
 		// the membership check, count update, and cache insertion atomic.
-		s.Lock()
+		s.RWMutex.Lock()
 		defer s.Unlock()
-		if !s.TrackMembers || s.memberMap[t.GuildID][t.User.ID] == nil {
-			err = s.updateGuildMemberCount(t.GuildID, 1)
-			if err != nil {
-				return err
-			}
+		gc, ok := s.guildCache[t.GuildID]
+		if !ok {
+			return ErrStateNotFound
+		}
+		g := gc.beginOpLocked(s)
+		defer gc.endOpLocked()
+		isNew := !s.TrackMembers || gc.ensureMembersIndexLocked()[t.User.ID].member == nil
+		if isNew {
+			g.MemberCount++
 		}
 
 		// Caches member if tracking is enabled.
 		if s.TrackMembers {
-			err = s.memberAdd(t.Member)
+			err = gc.addOrUpdateMemberLocked(s, copyMember(t.Member))
 		}
 	case *GuildMemberUpdate:
 		if s.TrackMembers {
@@ -2793,10 +2761,15 @@ func (s *State) OnInterface(se *Session, i interface{}) (err error) {
 				return ErrStateInvalidData
 			}
 
-			s.Lock()
+			s.RWMutex.Lock()
 			defer s.Unlock()
+			gc, ok := s.guildCache[t.GuildID]
+			if !ok {
+				return ErrStateNotFound
+			}
+			gc.observeExposureLocked(s)
 			member := *t.Member
-			if old := s.memberMap[t.GuildID][t.User.ID]; old != nil {
+			if old := gc.ensureMembersIndexLocked()[t.User.ID].member; old != nil {
 				t.BeforeUpdate = copyMember(old)
 				if t.nickMissing {
 					member.Nick = old.Nick
@@ -2806,7 +2779,7 @@ func (s *State) OnInterface(se *Session, i interface{}) (err error) {
 				}
 			}
 
-			err = s.memberAdd(&member)
+			err = gc.addOrUpdateMemberLocked(s, copyMember(&member))
 		}
 	case *GuildMemberRemove:
 		if t == nil || t.Member == nil || t.Member.GuildID == "" {
@@ -2816,26 +2789,27 @@ func (s *State) OnInterface(se *Session, i interface{}) (err error) {
 			return ErrStateInvalidData
 		}
 
-		// Updates the MemberCount of the guild.
-		s.Lock()
-		err = s.updateGuildMemberCount(t.Member.GuildID, -1)
-		s.Unlock()
-		if err != nil {
-			return err
+		// Combine MemberCount update, BeforeDelete capture, member removal,
+		// and presence removal under a single write lock.
+		s.RWMutex.Lock()
+		defer s.Unlock()
+		gc, ok := s.guildCache[t.GuildID]
+		if !ok {
+			return ErrStateNotFound
 		}
+		g := gc.beginOpLocked(s)
+		defer gc.endOpLocked()
+		g.MemberCount--
 
-		// Removes member from the cache if tracking is enabled.
 		if s.TrackMembers {
-			old, err := s.Member(t.Member.GuildID, t.Member.User.ID)
-			if err == nil {
-				oldCopy := *old
+			if entry, exists := gc.ensureMembersIndexLocked()[t.User.ID]; exists && entry.member != nil {
+				oldCopy := *entry.member
 				t.BeforeDelete = &oldCopy
+				_, _ = gc.removeMemberLocked(s, t.User.ID)
 			}
-
-			err = s.MemberRemove(t.Member)
 		}
 		if s.TrackPresences {
-			presenceErr := s.PresenceRemove(t.Member.GuildID, &Presence{User: t.Member.User})
+			presenceErr := gc.removePresenceLocked(s, t.User.ID)
 			if presenceErr != nil && !errors.Is(presenceErr, ErrStateNotFound) && err == nil {
 				err = presenceErr
 			}
@@ -2850,40 +2824,26 @@ func (s *State) OnInterface(se *Session, i interface{}) (err error) {
 					return ErrStateInvalidData
 				}
 			}
-
-			// Copy the guild once for the whole chunk; copying per
-			// member would churn through one guild snapshot per entry.
-			s.Lock()
-			guild, gok := s.guildMap[t.GuildID]
-			members, mok := s.memberMap[t.GuildID]
-			if gok && mok {
-				updated := *guild
-				updated.Members = append([]*Member(nil), guild.Members...)
-				batch := make([]*Member, len(t.Members))
-				for i := range t.Members {
-					t.Members[i].GuildID = t.GuildID
-					batch[i] = copyMember(t.Members[i])
-				}
-				membersAddToGuild(members, &updated, batch)
-				s.replaceGuild(guild, &updated)
-			} else {
-				err = ErrStateNotFound
-			}
-			s.Unlock()
 		}
 
-		if s.TrackPresences {
-			s.Lock()
-			guild, ok := s.guildMap[t.GuildID]
-			if ok {
-				updated := *guild
-				updated.Presences = append([]*Presence(nil), guild.Presences...)
-				if perr := presencesAddToGuild(&updated, t.Presences); perr != nil {
-					err = perr
-				}
-				s.replaceGuild(guild, &updated)
-			} else {
+		if s.TrackMembers || s.TrackPresences {
+			s.RWMutex.Lock()
+			gc, ok := s.guildCache[t.GuildID]
+			if !ok {
 				err = ErrStateNotFound
+			} else {
+				gc.beginOpLocked(s)
+				if s.TrackMembers {
+					if merr := gc.addMembersChunkLocked(s, t.GuildID, t.Members); merr != nil {
+						err = merr
+					}
+				}
+				if s.TrackPresences {
+					if perr := gc.addPresencesChunkLocked(s, t.Presences); perr != nil {
+						err = perr
+					}
+				}
+				gc.endOpLocked()
 			}
 			s.Unlock()
 		}
@@ -2899,56 +2859,68 @@ func (s *State) OnInterface(se *Session, i interface{}) (err error) {
 			if t == nil || t.GuildRole == nil || t.Role == nil {
 				return ErrStateInvalidData
 			}
-			old, err := s.Role(t.GuildID, t.Role.ID)
-			if err == nil {
-				oldCopy := *old
+			s.RWMutex.Lock()
+			defer s.Unlock()
+			gc, ok := s.guildCache[t.GuildID]
+			if !ok {
+				return ErrStateNotFound
+			}
+			gc.observeExposureLocked(s)
+			index := gc.ensureRolesIndex()
+			if entry, exists := index[t.Role.ID]; exists && entry.role != nil {
+				oldCopy := *entry.role
 				t.BeforeUpdate = &oldCopy
 			}
-
-			err = s.RoleAdd(t.GuildID, t.Role)
+			gc.addOrUpdateRoleLocked(s, t.Role)
 		}
 	case *GuildRoleDelete:
 		if s.TrackRoles {
 			if t == nil {
 				return ErrStateInvalidData
 			}
-			old, err := s.Role(t.GuildID, t.RoleID)
-			if err == nil {
-				oldCopy := *old
+			s.RWMutex.Lock()
+			defer s.Unlock()
+			gc, ok := s.guildCache[t.GuildID]
+			if !ok {
+				return ErrStateNotFound
+			}
+			gc.observeExposureLocked(s)
+			index := gc.ensureRolesIndex()
+			if entry, exists := index[t.RoleID]; exists && entry.role != nil {
+				oldCopy := *entry.role
 				t.BeforeDelete = &oldCopy
 			}
-
-			err = s.RoleRemove(t.GuildID, t.RoleID)
+			err = gc.removeRoleLocked(s, t.RoleID)
 		}
 	case *GuildEmojisUpdate:
 		if s.TrackEmojis {
 			if t == nil {
 				return ErrStateInvalidData
 			}
-			s.Lock()
+			s.RWMutex.Lock()
 			defer s.Unlock()
-			guild, ok := s.guildMap[t.GuildID]
+			gc, ok := s.guildCache[t.GuildID]
 			if !ok {
 				return ErrStateNotFound
 			}
-			updated := *guild
-			updated.Emojis = t.Emojis
-			s.replaceGuild(guild, &updated)
+			g := gc.ensureGuildWritableLocked(s)
+			g.Emojis = t.Emojis
+			gc.ownedSlices &^= sliceOwnedEmojis
+			gc.emojis = nil
 		}
 	case *GuildStickersUpdate:
 		if s.TrackStickers {
 			if t == nil {
 				return ErrStateInvalidData
 			}
-			s.Lock()
+			s.RWMutex.Lock()
 			defer s.Unlock()
-			guild, ok := s.guildMap[t.GuildID]
+			gc, ok := s.guildCache[t.GuildID]
 			if !ok {
 				return ErrStateNotFound
 			}
-			updated := *guild
-			updated.Stickers = t.Stickers
-			s.replaceGuild(guild, &updated)
+			g := gc.ensureGuildWritableLocked(s)
+			g.Stickers = t.Stickers
 		}
 	case *GuildSoundboardSoundCreate:
 		if t == nil || t.SoundboardSound == nil {
@@ -3050,11 +3022,9 @@ func (s *State) OnInterface(se *Session, i interface{}) (err error) {
 				return ErrStateInvalidData
 			}
 			// Thread tracking can be enabled without caching parent channels.
-			s.Lock()
-			if guild, ok := s.guildMap[t.GuildID]; ok {
-				updated := *guild
-				s.removeChildThreads(&updated, t.ID)
-				s.replaceGuild(guild, &updated)
+			s.RWMutex.Lock()
+			if gc, ok := s.guildCache[t.GuildID]; ok {
+				s.removeChildThreadsFromCache(gc, t.ID)
 			} else {
 				err = ErrStateNotFound
 			}
@@ -3080,7 +3050,7 @@ func (s *State) OnInterface(se *Session, i interface{}) (err error) {
 				lastPinTimestamp = &parsed
 			}
 
-			s.Lock()
+			s.RWMutex.Lock()
 			channel, ok := s.channelMap[t.ChannelID]
 			if !ok {
 				s.Unlock()
@@ -3236,21 +3206,43 @@ func (s *State) OnInterface(se *Session, i interface{}) (err error) {
 				return ErrStateInvalidData
 			}
 
-			var old *VoiceState
-			old, err = s.VoiceState(t.GuildID, t.UserID)
-			if err == nil {
-				oldCopy := *old
+			s.RWMutex.Lock()
+			defer s.Unlock()
+			gc, ok := s.guildCache[t.GuildID]
+			if !ok {
+				return ErrStateNotFound
+			}
+			index := gc.ensureVoiceStatesIndex()
+			if entry, exists := index[t.UserID]; exists && entry.state != nil {
+				oldCopy := *entry.state
 				t.BeforeUpdate = &oldCopy
 			}
-
-			err = s.voiceStateUpdate(t)
+			gc.updateVoiceStateLocked(s, t)
 		}
 	case *PresenceUpdate:
 		if (s.TrackPresences || s.TrackMembers) && t == nil {
 			return ErrStateInvalidData
 		}
+		if !s.TrackPresences && !s.TrackMembers {
+			return nil
+		}
+
+		s.RWMutex.Lock()
+		defer s.Unlock()
+
+		var gc *guildCache
+		var hasGuild bool
 		if s.TrackPresences {
-			err = s.PresenceAdd(t.GuildID, &t.Presence)
+			if t.User == nil || t.User.ID == "" {
+				return ErrStateInvalidData
+			}
+			gc, hasGuild = s.guildCache[t.GuildID]
+			if !hasGuild {
+				return ErrStateNotFound
+			}
+			gc.beginOpLocked(s)
+			defer gc.endOpLocked()
+			err = gc.addOrUpdatePresenceLocked(s, &t.Presence)
 			if err != nil {
 				return err
 			}
@@ -3263,21 +3255,29 @@ func (s *State) OnInterface(se *Session, i interface{}) (err error) {
 			if t.User == nil || t.User.ID == "" {
 				return ErrStateInvalidData
 			}
+			if !hasGuild {
+				gc, hasGuild = s.guildCache[t.GuildID]
+			}
+			if !hasGuild {
+				if t.Status == StatusOffline {
+					return
+				}
+				return ErrStateNotFound
+			}
+			if !s.TrackPresences {
+				gc.observeExposureLocked(s)
+			}
 
-			// Keep the lookup and replacement atomic with other member updates.
-			s.Lock()
-			defer s.Unlock()
-			m := s.memberMap[t.GuildID][t.User.ID]
-
+			m := gc.ensureMembersIndexLocked()[t.User.ID].member
 			if m == nil {
 				if t.Status == StatusOffline {
 					return
 				}
 				// Member not found; this is a user coming online
-				m = &Member{
+				m = copyMember(&Member{
 					GuildID: t.GuildID,
 					User:    t.User,
-				}
+				})
 			} else {
 				if !presenceChangesMemberUser(m.User, t) {
 					// Most presence updates carry only the user ID; the
@@ -3286,7 +3286,7 @@ func (s *State) OnInterface(se *Session, i interface{}) (err error) {
 					return
 				}
 				// The cached member is a shared snapshot; mutate a
-				// copy and let memberAdd replace it.
+				// copy and let addOrUpdateMemberLocked replace it.
 				m = copyMember(m)
 				if t.Status != StatusOffline && m.User != nil && t.User.Username != "" {
 					m.User.Username = t.User.Username
@@ -3302,14 +3302,14 @@ func (s *State) OnInterface(se *Session, i interface{}) (err error) {
 				}
 			}
 
-			err = s.memberAdd(m)
+			err = gc.addOrUpdateMemberLocked(s, m)
 		}
 	case *UserUpdate:
 		if t == nil || t.User == nil || t.User.ID == "" {
 			return ErrStateInvalidData
 		}
 		user := *t.User
-		s.Lock()
+		s.RWMutex.Lock()
 		s.User = &user
 		s.Unlock()
 	}
@@ -3349,25 +3349,20 @@ func (s *State) UserChannelPermissions(userID, channelID string) (apermissions i
 		return 0, ErrNilState
 	}
 
-	s.RLock()
+	s.RWMutex.RLock()
 	defer s.RUnlock()
 
-	guild, channel, thread, err := s.channelPermissionContext(channelID)
+	gc, channel, thread, err := s.channelPermissionContext(channelID)
 	if err != nil {
 		return
 	}
 
-	members, ok := s.memberMap[guild.ID]
+	member, ok := gc.lookupMemberRLocked(s, userID)
 	if !ok {
 		return 0, ErrStateNotFound
 	}
 
-	member, ok := members[userID]
-	if !ok {
-		return 0, ErrStateNotFound
-	}
-
-	apermissions = memberPermissions(guild, channel, userID, member.Roles)
+	apermissions = memberPermissions(gc.guild, channel, userID, member.Roles)
 	if obfuscatedPermissionsUnknown(channel, apermissions, userID, s.userID()) {
 		return 0, ErrChannelObfuscated
 	}
@@ -3389,15 +3384,15 @@ func (s *State) MessagePermissions(message *Message) (apermissions int64, err er
 		return 0, ErrMessageIncompletePermissions
 	}
 
-	s.RLock()
+	s.RWMutex.RLock()
 	defer s.RUnlock()
 
-	guild, channel, thread, err := s.channelPermissionContext(message.ChannelID)
+	gc, channel, thread, err := s.channelPermissionContext(message.ChannelID)
 	if err != nil {
 		return
 	}
 
-	apermissions = memberPermissions(guild, channel, message.Author.ID, message.Member.Roles)
+	apermissions = memberPermissions(gc.guild, channel, message.Author.ID, message.Member.Roles)
 	if obfuscatedPermissionsUnknown(channel, apermissions, message.Author.ID, s.userID()) {
 		return 0, ErrChannelObfuscated
 	}
@@ -3410,7 +3405,7 @@ func (s *State) currentUserID() string {
 	if s == nil {
 		return ""
 	}
-	s.RLock()
+	s.RWMutex.RLock()
 	defer s.RUnlock()
 	return s.userID()
 }
@@ -3423,7 +3418,7 @@ func (s *State) userID() string {
 	return s.User.ID
 }
 
-func (s *State) channelPermissionContext(channelID string) (guild *Guild, channel *Channel, thread bool, err error) {
+func (s *State) channelPermissionContext(channelID string) (gc *guildCache, channel *Channel, thread bool, err error) {
 	var ok bool
 	channel, ok = s.channelMap[channelID]
 	if !ok {
@@ -3440,7 +3435,7 @@ func (s *State) channelPermissionContext(channelID string) (guild *Guild, channe
 		}
 	}
 
-	guild, ok = s.guildMap[channel.GuildID]
+	gc, ok = s.guildCache[channel.GuildID]
 	if !ok {
 		err = ErrStateNotFound
 	}
@@ -3457,7 +3452,7 @@ func (s *State) UserColor(userID, channelID string) int {
 		return 0
 	}
 
-	s.RLock()
+	s.RWMutex.RLock()
 	defer s.RUnlock()
 
 	channel, ok := s.channelMap[channelID]
@@ -3465,22 +3460,17 @@ func (s *State) UserColor(userID, channelID string) int {
 		return 0
 	}
 
-	guild, ok := s.guildMap[channel.GuildID]
+	gc, ok := s.guildCache[channel.GuildID]
 	if !ok {
 		return 0
 	}
 
-	members, ok := s.memberMap[guild.ID]
+	member, ok := gc.lookupMemberRLocked(s, userID)
 	if !ok {
 		return 0
 	}
 
-	member, ok := members[userID]
-	if !ok {
-		return 0
-	}
-
-	return firstRoleColorColor(guild, member.Roles)
+	return firstRoleColorColor(gc.guild, member.Roles)
 }
 
 // MessageColor returns the color of the author's name as displayed
@@ -3494,7 +3484,7 @@ func (s *State) MessageColor(message *Message) int {
 		return 0
 	}
 
-	s.RLock()
+	s.RWMutex.RLock()
 	defer s.RUnlock()
 
 	channel, ok := s.channelMap[message.ChannelID]
@@ -3502,12 +3492,12 @@ func (s *State) MessageColor(message *Message) int {
 		return 0
 	}
 
-	guild, ok := s.guildMap[channel.GuildID]
+	gc, ok := s.guildCache[channel.GuildID]
 	if !ok {
 		return 0
 	}
 
-	return firstRoleColorColor(guild, message.Member.Roles)
+	return firstRoleColorColor(gc.guild, message.Member.Roles)
 }
 
 func firstRoleColorColor(guild *Guild, memberRoles []string) int {
