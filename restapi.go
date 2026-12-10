@@ -482,8 +482,9 @@ func (s *Session) requestWithLockedBucketAttempt(method, urlStr, contentType str
 	// Publish a known cooldown before releasing the bucket or reading a body
 	// that may stall or fail. Later body-derived deadlines can only extend it.
 	headerCooldownSet := false
-	isGlobalRateLimitHeader := strings.EqualFold(resp.Header.Get("X-Ratelimit-Global"), "true") || strings.EqualFold(resp.Header.Get("X-Ratelimit-Scope"), "global")
+	isGlobalRateLimitHeader := false
 	if resp.StatusCode == http.StatusTooManyRequests {
+		isGlobalRateLimitHeader = strings.EqualFold(resp.Header.Get("X-Ratelimit-Global"), "true") || strings.EqualFold(resp.Header.Get("X-Ratelimit-Scope"), "global")
 		if retryAfter, parseErr := retryAfterHeader(resp.Header); parseErr == nil && retryAfter > 0 {
 			reset := time.Now().Add(retryAfter)
 			if isGlobalRateLimitHeader {
@@ -500,7 +501,7 @@ func (s *Session) requestWithLockedBucketAttempt(method, urlStr, contentType str
 		return
 	}
 
-	response, err = readRESTResponseBody(resp, resolveByteLimit(cfg.MaxResponseBytes, DefaultMaxRESTResponseBytes))
+	response, err = readRESTResponseBody(req.Method, resp, resolveByteLimit(cfg.MaxResponseBytes, DefaultMaxRESTResponseBytes))
 	if err != nil {
 		if resp.StatusCode == http.StatusTooManyRequests && !headerCooldownSet && errors.Is(err, ErrPayloadTooLarge) {
 			s.log(LogWarning, "%s returned an oversized 429 without Retry-After, pausing for %v", redactedURL(urlStr), nonJSONRateLimitCooldown)

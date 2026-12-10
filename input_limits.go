@@ -338,7 +338,7 @@ func releasePooledBytesBuffer(pool *sync.Pool, buf *bytes.Buffer, maxCap int) {
 // When usedBuf is true, err is nil and the returned slice aliases buf.Bytes().
 // When usedBuf is false, the returned slice (if any) does not alias buf and
 // the caller may release buf immediately.
-func readPooledOrLimited(r io.Reader, buf *bytes.Buffer, lr *io.LimitedReader, poolCap int64, limit int64, scope string) ([]byte, bool, error) {
+func readPooledOrLimited(r io.Reader, buf *bytes.Buffer, poolCap int64, limit int64, scope string) ([]byte, bool, error) {
 	buf.Reset()
 	if limit < 0 {
 		if _, err := buf.ReadFrom(r); err != nil {
@@ -352,18 +352,35 @@ func readPooledOrLimited(r io.Reader, buf *bytes.Buffer, lr *io.LimitedReader, p
 		fastCap = limit + 1
 	}
 
-	lr.R = r
-	lr.N = fastCap
-	_, err := buf.ReadFrom(lr)
-	lr.R = nil
-	if err != nil {
-		return nil, false, wrapReadLimitError(err, limit, scope)
-	}
-	if int64(buf.Len()) > limit {
-		return nil, false, &PayloadTooLargeError{Scope: scope, Limit: limit}
-	}
-	if int64(buf.Len()) < fastCap {
-		return buf.Bytes(), true, nil
+	for int64(buf.Len()) < fastCap {
+		avail := buf.AvailableBuffer()
+		if cap(avail) == 0 {
+			rem := fastCap - int64(buf.Len())
+			grow := int64(bytes.MinRead)
+			if rem < grow {
+				grow = rem
+			}
+			buf.Grow(int(grow))
+			avail = buf.AvailableBuffer()
+		}
+		dst := avail[:cap(avail)]
+		rem := fastCap - int64(buf.Len())
+		if int64(len(dst)) > rem {
+			dst = dst[:rem]
+		}
+		n, err := r.Read(dst)
+		if n > 0 {
+			_, _ = buf.Write(dst[:n])
+		}
+		if int64(buf.Len()) > limit {
+			return nil, false, &PayloadTooLargeError{Scope: scope, Limit: limit}
+		}
+		if err == io.EOF {
+			return buf.Bytes(), true, nil
+		}
+		if err != nil {
+			return nil, false, wrapReadLimitError(err, limit, scope)
+		}
 	}
 
 	// Hit fastCap: check whether r actually has more data before spilling.
@@ -462,7 +479,6 @@ func drainWSFrameReader(fr *wsFrameReader) error {
 
 type gatewayInflateState struct {
 	buf bytes.Buffer
-	lr  io.LimitedReader
 	br  bytes.Reader
 }
 
@@ -518,8 +534,8 @@ func readGatewayMessageLimited(wsConn *websocket.Conn, msgLimit, inflateLimit in
 	return messageType, data, nil
 }
 
-func readRESTResponseBody(resp *http.Response, limit int64) ([]byte, error) {
-	hasBody := resp.Body != http.NoBody && (resp.Request == nil || resp.Request.Method != http.MethodHead)
+func readRESTResponseBody(method string, resp *http.Response, limit int64) ([]byte, error) {
+	hasBody := resp.Body != http.NoBody && method != http.MethodHead && (resp.Request == nil || resp.Request.Method != http.MethodHead)
 	if limit > 0 && hasBody && resp.ContentLength > limit {
 		return nil, &PayloadTooLargeError{Scope: "rest", Limit: limit}
 	}

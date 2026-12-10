@@ -1121,8 +1121,7 @@ func TestReadLimitedBoundaries(t *testing.T) {
 			}
 
 			var buf bytes.Buffer
-			var lr io.LimitedReader
-			gotPooled, _, err := readPooledOrLimited(bytes.NewReader(exact), &buf, &lr, maxPooledGatewayReadBuffer, limit, "gateway")
+			gotPooled, _, err := readPooledOrLimited(bytes.NewReader(exact), &buf, maxPooledGatewayReadBuffer, limit, "gateway")
 			if err != nil {
 				t.Fatalf("readPooledOrLimited(exact=%d) error = %v", limit, err)
 			}
@@ -1130,11 +1129,30 @@ func TestReadLimitedBoundaries(t *testing.T) {
 				t.Fatalf("readPooledOrLimited(exact=%d) returned %d bytes", limit, len(gotPooled))
 			}
 
-			if _, _, err := readPooledOrLimited(bytes.NewReader(over), &buf, &lr, maxPooledGatewayReadBuffer, limit, "gateway"); !errors.Is(err, ErrPayloadTooLarge) {
+			if _, _, err := readPooledOrLimited(bytes.NewReader(over), &buf, maxPooledGatewayReadBuffer, limit, "gateway"); !errors.Is(err, ErrPayloadTooLarge) {
 				t.Fatalf("readPooledOrLimited(over=%d) error = %v, want ErrPayloadTooLarge", limit+1, err)
 			}
 		})
 	}
+
+	// Exact poolCap payload in a poolCap-sized buffer must not grow the buffer past poolCap.
+	t.Run("ExactPoolCapDoesNotGrowBuffer", func(t *testing.T) {
+		exact := bytes.Repeat([]byte{'e'}, maxPooledGatewayReadBuffer)
+		buf := bytes.NewBuffer(make([]byte, 0, maxPooledGatewayReadBuffer))
+		got, usedBuf, err := readPooledOrLimited(bytes.NewReader(exact), buf, maxPooledGatewayReadBuffer, DefaultMaxGatewayMessageBytes, "gateway")
+		if err != nil {
+			t.Fatalf("readPooledOrLimited(exact poolCap) error = %v", err)
+		}
+		if !usedBuf {
+			t.Fatal("readPooledOrLimited(exact poolCap) spilled instead of keeping pooled buffer")
+		}
+		if buf.Cap() > maxPooledGatewayReadBuffer {
+			t.Fatalf("buf.Cap() = %d, grew past maxPooledGatewayReadBuffer (%d)", buf.Cap(), maxPooledGatewayReadBuffer)
+		}
+		if !bytes.Equal(got, exact) {
+			t.Fatalf("readPooledOrLimited(exact poolCap) len = %d, want %d", len(got), len(exact))
+		}
+	})
 
 	// Unlimited (-1) and math.MaxInt64 must never overflow or fail.
 	payload := bytes.Repeat([]byte{'z'}, 128<<10)
@@ -1144,11 +1162,36 @@ func TestReadLimitedBoundaries(t *testing.T) {
 			t.Fatalf("readLimited(limit=%d) err=%v len=%d", limit, err, len(got))
 		}
 		var buf bytes.Buffer
-		var lr io.LimitedReader
-		gotPooled, _, err := readPooledOrLimited(bytes.NewReader(payload), &buf, &lr, maxPooledGatewayReadBuffer, limit, "gateway")
+		gotPooled, _, err := readPooledOrLimited(bytes.NewReader(payload), &buf, maxPooledGatewayReadBuffer, limit, "gateway")
 		if err != nil || !bytes.Equal(gotPooled, payload) {
 			t.Fatalf("readPooledOrLimited(limit=%d) err=%v len=%d", limit, err, len(gotPooled))
 		}
+	}
+}
+
+func TestReadLimitedDeterministicAllocCeiling(t *testing.T) {
+	// Deterministic cumulative allocation bound (immune to GC timing): rejecting
+	// a 100 MiB stream under a 16 MiB cap must allocate at most cap + 10% total bytes.
+	const limit int64 = 16 << 20
+	maxAllowed := uint64(limit + limit/10)
+	src := io.LimitReader(readerFunc(func(p []byte) (int, error) {
+		for i := range p {
+			p[i] = 'x'
+		}
+		return len(p), nil
+	}), 100<<20)
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := readLimited(src, limit, "rest", -1)
+	runtime.ReadMemStats(&after)
+
+	if !errors.Is(err, ErrPayloadTooLarge) {
+		t.Fatalf("readLimited() error = %v, want ErrPayloadTooLarge", err)
+	}
+	allocated := after.TotalAlloc - before.TotalAlloc
+	if allocated > maxAllowed {
+		t.Fatalf("cumulative TotalAlloc = %d bytes, exceeds cap+10%% (%d bytes)", allocated, maxAllowed)
 	}
 }
 
@@ -1892,30 +1935,44 @@ func TestReadLimitedChunkedPreservesErrors(t *testing.T) {
 
 func TestRESTHeadAndOversized429Cooldown(t *testing.T) {
 	t.Run("HeadBodylessResponseNotRejectedByContentLength", func(t *testing.T) {
-		s, err := New("Bot test-token")
-		if err != nil {
-			t.Fatal(err)
-		}
-		s.MaxRESTResponseBytes = 1024
-		s.Client = &http.Client{
-			Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-				return &http.Response{
-					StatusCode:    http.StatusOK,
-					Status:        "200 OK",
-					Header:        http.Header{"Content-Length": {"2048"}},
-					ContentLength: 2048,
-					Body:          http.NoBody,
-					Request:       r,
-				}, nil
-			}),
-		}
+		for _, tc := range []struct {
+			name    string
+			body    io.ReadCloser
+			withReq bool
+		}{
+			{"NoBodyWithRequest", http.NoBody, true},
+			{"EmptyReaderNilRequest", io.NopCloser(strings.NewReader("")), false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s, err := New("Bot test-token")
+				if err != nil {
+					t.Fatal(err)
+				}
+				s.MaxRESTResponseBytes = 1024
+				s.Client = &http.Client{
+					Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+						resp := &http.Response{
+							StatusCode:    http.StatusOK,
+							Status:        "200 OK",
+							Header:        http.Header{"Content-Length": {"2048"}},
+							ContentLength: 2048,
+							Body:          tc.body,
+						}
+						if tc.withReq {
+							resp.Request = r
+						}
+						return resp, nil
+					}),
+				}
 
-		body, err := s.RequestWithBucketID(http.MethodHead, EndpointUser("123"), nil, EndpointUser("123"))
-		if err != nil {
-			t.Fatalf("HEAD RequestWithBucketID() error = %v, want nil", err)
-		}
-		if len(body) != 0 {
-			t.Fatalf("HEAD body len = %d, want 0", len(body))
+				body, err := s.RequestWithBucketID(http.MethodHead, EndpointUser("123"), nil, EndpointUser("123"))
+				if err != nil {
+					t.Fatalf("HEAD RequestWithBucketID() error = %v, want nil", err)
+				}
+				if len(body) != 0 {
+					t.Fatalf("HEAD body len = %d, want 0", len(body))
+				}
+			})
 		}
 	})
 

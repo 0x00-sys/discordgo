@@ -744,7 +744,6 @@ func decodeGatewayEventWithLimit(messageType int, message []byte, inflateLimit i
 		state := gatewayInflateBufferPool.Get().(*gatewayInflateState)
 		defer func() {
 			state.br.Reset(nil)
-			state.lr.R = nil
 			if state.buf.Cap() <= maxPooledGatewayInflateBuffer {
 				state.buf.Reset()
 				gatewayInflateBufferPool.Put(state)
@@ -755,7 +754,7 @@ func decodeGatewayEventWithLimit(messageType int, message []byte, inflateLimit i
 		if err != nil {
 			return nil, err
 		}
-		data, _, err := readPooledOrLimited(z, &state.buf, &state.lr, maxPooledGatewayInflateBuffer, inflateLimit, "gateway inflate")
+		data, _, err := readPooledOrLimited(z, &state.buf, maxPooledGatewayInflateBuffer, inflateLimit, "gateway inflate")
 		if closeErr := releaseGatewayZlibReader(z); err == nil {
 			err = closeErr
 		}
@@ -868,7 +867,6 @@ var gatewayReadBufferPool = sync.Pool{New: func() interface{} { return new(bytes
 // handling. Idle connections hold no buffer.
 type gatewayReadBuffer struct {
 	buf         *bytes.Buffer
-	lr          io.LimitedReader
 	frameReader wsFrameReader
 }
 
@@ -902,7 +900,7 @@ func (b *gatewayReadBuffer) readMessageWithLimits(wsConn *websocket.Conn, msgLim
 			return messageType, nil, &gatewayCorruptFrameError{err: zerr}
 		}
 
-		data, usedBuf, readErr := readPooledOrLimited(z, buf, &b.lr, maxPooledGatewayReadBuffer, inflateLimit, "gateway inflate")
+		data, usedBuf, readErr := readPooledOrLimited(z, buf, maxPooledGatewayReadBuffer, inflateLimit, "gateway inflate")
 		if closeErr := releaseGatewayZlibReader(z); readErr == nil {
 			readErr = closeErr
 		}
@@ -932,7 +930,7 @@ func (b *gatewayReadBuffer) readMessageWithLimits(wsConn *websocket.Conn, msgLim
 		return websocket.TextMessage, data, nil
 	}
 
-	data, usedBuf, readErr := readPooledOrLimited(r, buf, &b.lr, maxPooledGatewayReadBuffer, msgLimit, "gateway")
+	data, usedBuf, readErr := readPooledOrLimited(r, buf, maxPooledGatewayReadBuffer, msgLimit, "gateway")
 	if readErr != nil {
 		releasePooledBytesBuffer(&gatewayReadBufferPool, buf, maxPooledGatewayReadBuffer)
 		return messageType, nil, readErr
