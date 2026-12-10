@@ -714,3 +714,489 @@ func TestStateStructuralChurnRace(t *testing.T) {
 		t.Fatalf("post-churn UserChannelPermissions = (%#x, %v)", perms, err)
 	}
 }
+
+func TestStateGuildMemberAddTrackMembersDisabledNilUser(t *testing.T) {
+	state := NewState()
+	state.TrackMembers = false
+	session := &Session{StateEnabled: true, State: state}
+
+	if err := state.GuildAdd(&Guild{ID: "g1", MemberCount: 5}); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.OnInterface(session, &GuildMemberAdd{
+		Member: &Member{GuildID: "g1", User: nil},
+	}); err != nil {
+		t.Fatalf("GuildMemberAdd with TrackMembers=false and nil User failed: %v", err)
+	}
+	g, err := state.Guild("g1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.MemberCount != 6 {
+		t.Fatalf("MemberCount = %d, want 6", g.MemberCount)
+	}
+}
+
+func TestStateThreadListSyncFinalizesMemberBeforePublish(t *testing.T) {
+	state := NewState()
+	if err := state.GuildAdd(&Guild{ID: "g1"}); err != nil {
+		t.Fatal(err)
+	}
+
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for !stop.Load() {
+			if ch, err := state.Channel("t1"); err == nil && ch.Member != nil {
+				_ = ch.Member.Flags
+			}
+		}
+	}()
+
+	for i := 0; i < 200; i++ {
+		if err := state.ThreadListSync(&ThreadListSync{
+			GuildID: "g1",
+			Threads: []*Channel{{ID: "t1", GuildID: "g1", Type: ChannelTypeGuildPublicThread, ThreadMetadata: &ThreadMetadata{}}},
+			Members: []*ThreadMember{{ID: "t1", UserID: "bot", Flags: i}},
+		}); err != nil {
+			t.Fatalf("ThreadListSync %d: %v", i, err)
+		}
+	}
+	stop.Store(true)
+	wg.Wait()
+
+	ch, err := state.Channel("t1")
+	if err != nil || ch.Member == nil || ch.Member.Flags != 199 {
+		t.Fatalf("final thread channel = %+v, err=%v", ch, err)
+	}
+}
+
+func TestStateGuildAddRetainsChannelsWithoutTransientGap(t *testing.T) {
+	state := NewState()
+	makeG := func(name string) *Guild {
+		return &Guild{
+			ID:       "g1",
+			Name:     name,
+			Channels: []*Channel{{ID: "c-retained", GuildID: "g1", Name: name, Type: ChannelTypeGuildText}},
+			Threads:  []*Channel{{ID: "t-retained", GuildID: "g1", ParentID: "c-retained", Name: name, Type: ChannelTypeGuildPublicThread}},
+		}
+	}
+	if err := state.GuildAdd(makeG("v0")); err != nil {
+		t.Fatal(err)
+	}
+
+	var stop atomic.Bool
+	var missed atomic.Int64
+	var wg sync.WaitGroup
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				if _, err := state.Channel("c-retained"); err != nil {
+					missed.Add(1)
+				}
+				if _, err := state.Channel("t-retained"); err != nil {
+					missed.Add(1)
+				}
+			}
+		}()
+	}
+
+	for i := 1; i <= 200; i++ {
+		if err := state.GuildAdd(makeG("v" + strconv.Itoa(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stop.Store(true)
+	wg.Wait()
+	if got := missed.Load(); got != 0 {
+		t.Fatalf("concurrent Channel() observed %d transient misses during GuildAdd refresh", got)
+	}
+}
+
+func TestStatePublishMemberViewPreservesPresenceIndex(t *testing.T) {
+	state := NewState()
+	const n = deferSliceThreshold + 16
+	members := make([]*Member, n)
+	presences := make([]*Presence, n)
+	for i := 0; i < n; i++ {
+		uid := "u-" + strconv.Itoa(i)
+		members[i] = &Member{GuildID: "g1", User: &User{ID: uid, Username: uid}}
+		presences[i] = &Presence{User: &User{ID: uid}, Status: StatusOnline}
+	}
+	if err := state.GuildAdd(&Guild{
+		ID:        "g1",
+		Members:   members,
+		Presences: presences,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate external State.Lock/Unlock which advances externalWriteEpoch and invalidates indices.
+	state.Lock()
+	state.Guilds[0].MemberCount = n
+	state.Unlock()
+
+	// Publish guild snapshot so PresenceAdd takes the deferred-patch path after rebuilding presences.
+	if _, err := state.Guild("g1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.PresenceAdd("g1", &Presence{User: &User{ID: "u-0"}, Status: StatusIdle}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Now Member() publishes memberView while membersDirty is true (writeEpoch already matches).
+	// It must NOT invalidate the presence index or lose the deferred idle update.
+	if _, err := state.Member("g1", "u-0"); err != nil {
+		t.Fatal(err)
+	}
+	p, err := state.Presence("g1", "u-0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Status != StatusIdle {
+		t.Fatalf("Presence(g1, u-0).Status = %q, want %q", p.Status, StatusIdle)
+	}
+}
+
+func TestStateOnReadyRetainsSharedGuildWithoutEmptyGap(t *testing.T) {
+	state := NewState()
+	session := &Session{StateEnabled: true, State: state}
+	makeReady := func(extra string) *Ready {
+		guilds := []*Guild{
+			{
+				ID:       "g-shared",
+				Channels: []*Channel{{ID: "c-shared", GuildID: "g-shared", Type: ChannelTypeGuildText}},
+			},
+		}
+		if extra != "" {
+			guilds = append(guilds, &Guild{
+				ID:       extra,
+				Channels: []*Channel{{ID: "c-" + extra, GuildID: extra, Type: ChannelTypeGuildText}},
+			})
+		}
+		return &Ready{User: &User{ID: "bot"}, Guilds: guilds}
+	}
+	if err := state.onReady(session, makeReady("g-old")); err != nil {
+		t.Fatal(err)
+	}
+
+	var stop atomic.Bool
+	var missed atomic.Int64
+	var wg sync.WaitGroup
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				if _, err := state.Guild("g-shared"); err != nil {
+					missed.Add(1)
+				}
+				if _, err := state.Channel("c-shared"); err != nil {
+					missed.Add(1)
+				}
+			}
+		}()
+	}
+
+	for i := 0; i < 100; i++ {
+		if err := state.onReady(session, makeReady("g-"+strconv.Itoa(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stop.Store(true)
+	wg.Wait()
+
+	if got := missed.Load(); got != 0 {
+		t.Fatalf("concurrent lookups observed %d transient misses for shared guild/channel during onReady", got)
+	}
+	if _, err := state.Guild("g-old"); !errors.Is(err, ErrStateNotFound) {
+		t.Fatalf("removed guild g-old lookup = %v, want ErrStateNotFound", err)
+	}
+}
+
+func TestStateGuildRemoveUnqueuesDirtyGuild(t *testing.T) {
+	state := NewState()
+	const n = deferSliceThreshold + 16
+	members := make([]*Member, n)
+	presences := make([]*Presence, n)
+	for i := 0; i < n; i++ {
+		uid := "u-" + strconv.Itoa(i)
+		members[i] = &Member{GuildID: "g-only", User: &User{ID: uid, Username: uid}}
+		presences[i] = &Presence{User: &User{ID: uid}, Status: StatusOnline}
+	}
+	if err := state.GuildAdd(&Guild{
+		ID:        "g-only",
+		Members:   members,
+		Presences: presences,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := state.Guild("g-only"); err != nil {
+		t.Fatal(err)
+	}
+	// Deferred presence update queues g-only into its stripe's dirtyGuilds.
+	if err := state.PresenceAdd("g-only", &Presence{User: &User{ID: "u-0"}, Status: StatusIdle}); err != nil {
+		t.Fatal(err)
+	}
+	if state.dirtyGuildCount.Load() != 1 {
+		t.Fatalf("dirtyGuildCount = %d, want 1", state.dirtyGuildCount.Load())
+	}
+
+	idx := stateStripeIndex("g-only")
+	if err := state.GuildRemove(&Guild{ID: "g-only"}); err != nil {
+		t.Fatal(err)
+	}
+	if state.dirtyGuildCount.Load() != 0 {
+		t.Fatalf("dirtyGuildCount after GuildRemove = %d, want 0", state.dirtyGuildCount.Load())
+	}
+	if len(state.stripes[idx].dirtyGuilds) != 0 {
+		t.Fatalf("stripe dirtyGuilds still retains %d entries after GuildRemove", len(state.stripes[idx].dirtyGuilds))
+	}
+}
+
+func TestStateExternalLockChannelOverwriteRace(t *testing.T) {
+	state := NewState()
+	if err := state.GuildAdd(&Guild{
+		ID: "g1",
+		Roles: []*Role{
+			{ID: "g1", Permissions: PermissionViewChannel},
+		},
+		Channels: []*Channel{
+			{
+				ID:      "c1",
+				GuildID: "g1",
+				Type:    ChannelTypeGuildText,
+				PermissionOverwrites: []*PermissionOverwrite{
+					{ID: "g1", Type: PermissionOverwriteTypeRole, Allow: PermissionSendMessages},
+				},
+			},
+		},
+		Members: []*Member{
+			{GuildID: "g1", User: &User{ID: "u1"}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				_, _ = state.UserChannelPermissions("u1", "c1")
+				_, _ = state.Channel("c1")
+			}
+		}()
+	}
+
+	for i := 0; i < 100; i++ {
+		state.Lock()
+		allow := int64(PermissionSendMessages)
+		if i%2 == 1 {
+			allow = PermissionManageChannels
+		}
+		state.Guilds[0].Channels[0].PermissionOverwrites = []*PermissionOverwrite{
+			{ID: "g1", Type: PermissionOverwriteTypeRole, Allow: allow},
+		}
+		state.Unlock()
+	}
+	stop.Store(true)
+	wg.Wait()
+
+	// Final iteration (i=99, odd) set PermissionManageChannels.
+	perms, err := state.UserChannelPermissions("u1", "c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perms&PermissionManageChannels == 0 || perms&PermissionSendMessages != 0 {
+		t.Fatalf("after Lock channel overwrite mutation perms = %#x, want ManageChannels without SendMessages", perms)
+	}
+}
+
+func TestStateExternalGuildSwapSlotRace(t *testing.T) {
+	state := NewState()
+	session := &Session{StateEnabled: true, State: state}
+
+	// Pick two guild IDs guaranteed to map to different stripes.
+	gidA := "swap-guild-0"
+	gidB := "swap-guild-1"
+	for i := 1; stateStripeIndex(gidA) == stateStripeIndex(gidB); i++ {
+		gidB = "swap-guild-" + strconv.Itoa(i)
+	}
+	for _, gid := range []string{gidA, gidB} {
+		if err := state.GuildAdd(&Guild{
+			ID:      gid,
+			Members: []*Member{{GuildID: gid, User: &User{ID: "u1", Username: "u1"}}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Externally swap State.Guilds[0] and State.Guilds[1] under State.Lock().
+	state.Lock()
+	state.Guilds[0], state.Guilds[1] = state.Guilds[1], state.Guilds[0]
+	state.Unlock()
+
+	var wg sync.WaitGroup
+	for _, gid := range []string{gidA, gidB} {
+		target := gid
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				_ = state.OnInterface(session, &GuildMemberUpdate{
+					Member: &Member{
+						GuildID: target,
+						Nick:    "n-" + strconv.Itoa(i),
+						User:    &User{ID: "u1", Username: "u1"},
+					},
+				})
+			}
+		}()
+	}
+	wg.Wait()
+
+	state.RLock()
+	defer state.RUnlock()
+	if len(state.Guilds) != 2 {
+		t.Fatalf("len(State.Guilds) = %d, want 2", len(state.Guilds))
+	}
+	for _, g := range state.Guilds {
+		if g.Members[0].Nick != "n-49" {
+			t.Fatalf("guild %s Members[0].Nick = %q, want n-49", g.ID, g.Members[0].Nick)
+		}
+	}
+}
+
+func TestStateObfuscatedPermissionsUnderRLockWithPendingWriter(t *testing.T) {
+	state := NewState()
+	state.User = &User{ID: "bot"}
+	if err := state.GuildAdd(&Guild{
+		ID: "g1",
+		Roles: []*Role{
+			{ID: "g1", Permissions: PermissionViewChannel},
+		},
+		Channels: []*Channel{
+			{ID: "c-obf", GuildID: "g1", Type: ChannelTypeGuildText, Flags: ChannelFlagObfuscated},
+		},
+		Members: []*Member{
+			{GuildID: "g1", User: &User{ID: "bot"}},
+			{GuildID: "g1", User: &User{ID: "other"}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	state.RLock()
+	writerStarted := make(chan struct{})
+	writerDone := make(chan struct{})
+	go func() {
+		close(writerStarted)
+		state.Lock()
+		state.Guilds[0].MemberCount++
+		state.Unlock()
+		close(writerDone)
+	}()
+	<-writerStarted
+	time.Sleep(10 * time.Millisecond)
+
+	done := make(chan error, 1)
+	go func() {
+		if _, err := state.UserChannelPermissions("bot", "c-obf"); err != nil {
+			done <- err
+			return
+		}
+		if _, err := state.UserChannelPermissions("other", "c-obf"); !errors.Is(err, ErrChannelObfuscated) {
+			done <- errors.New("expected ErrChannelObfuscated for other user")
+			return
+		}
+		if _, err := state.MessagePermissions(&Message{
+			ChannelID: "c-obf",
+			Author:    &User{ID: "bot"},
+			Member:    &Member{},
+		}); err != nil {
+			done <- err
+			return
+		}
+		done <- nil
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			state.RUnlock()
+			<-writerDone
+			t.Fatalf("obfuscated permission check under RLock failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		state.RUnlock()
+		<-writerDone
+		t.Fatal("deadlock in obfuscated permission check while holding State.RLock with pending writer")
+	}
+
+	state.RUnlock()
+	<-writerDone
+}
+
+func TestStatePermissionGenerationConsistency(t *testing.T) {
+	state := NewState()
+	ch := &Channel{ID: "c1", GuildID: "g1", Type: ChannelTypeGuildText}
+	// State A: user has role R, role R does NOT grant SendMessages.
+	// State B: user does NOT have role R, role R DOES grant SendMessages.
+	// Neither complete state grants user SendMessages.
+	guildA := func() *Guild {
+		return &Guild{
+			ID:       "g1",
+			Roles:    []*Role{{ID: "g1", Permissions: PermissionViewChannel}, {ID: "r1", Permissions: PermissionReadMessageHistory}},
+			Channels: []*Channel{ch},
+			Members:  []*Member{{GuildID: "g1", User: &User{ID: "u1"}, Roles: []string{"r1"}}},
+		}
+	}
+	guildB := func() *Guild {
+		return &Guild{
+			ID:       "g1",
+			Roles:    []*Role{{ID: "g1", Permissions: PermissionViewChannel}, {ID: "r1", Permissions: PermissionSendMessages}},
+			Channels: []*Channel{ch},
+			Members:  []*Member{{GuildID: "g1", User: &User{ID: "u1"}, Roles: nil}},
+		}
+	}
+	if err := state.GuildAdd(guildA()); err != nil {
+		t.Fatal(err)
+	}
+
+	var stop atomic.Bool
+	var invalid atomic.Int64
+	var wg sync.WaitGroup
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				perms, err := state.UserChannelPermissions("u1", "c1")
+				if err == nil && perms&PermissionSendMessages != 0 {
+					invalid.Add(1)
+				}
+			}
+		}()
+	}
+
+	for i := 0; i < 300; i++ {
+		if i%2 == 0 {
+			_ = state.GuildAdd(guildB())
+		} else {
+			_ = state.GuildAdd(guildA())
+		}
+	}
+	stop.Store(true)
+	wg.Wait()
+
+	if got := invalid.Load(); got != 0 {
+		t.Fatalf("UserChannelPermissions observed mixed-generation SendMessages %d times", got)
+	}
+}

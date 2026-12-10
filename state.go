@@ -71,16 +71,20 @@ type State struct {
 	// Sharded per-guild and per-channel caches with lock-free atomic read
 	// snapshots so readers never contend on State.RWMutex. channelMap is
 	// maintained in lockstep under State.RWMutex.Lock().
-	stripes         [stateStripeCount]guildStripe
-	chanStripes     [stateStripeCount]chanStripe
-	activeStripes   uint64
-	extLockedGuilds []*guildCache
-	channelMap      map[string]*Channel
+	stripes           [stateStripeCount]guildStripe
+	chanStripes       [stateStripeCount]chanStripe
+	activeStripes     uint64
+	activeChanStripes uint64
+	extLockedGuilds   []*guildCache
+	channelMap        map[string]*Channel
 
 	// Flat lock-free guild lookup snapshot lazily built from allGuilds.
 	guildsSnapMu sync.Mutex
 	allGuilds    map[string]*guildCache
 	guildsSnap   atomic.Pointer[map[string]*guildCache]
+
+	// Cached current user ID for lock-free obfuscated permission checks.
+	cachedUserID atomic.Pointer[string]
 
 	// External snapshot observation epochs incremented by State.RLock/Lock,
 	// plus count of guilds queued with deferred slice patches or unsynced slots.
@@ -373,9 +377,17 @@ func (s *State) guildAdd(guild *Guild, preserveCreateFields bool) error {
 			if gc.permSnap.Load() != nil {
 				gc.permSnap.Store(nil)
 			}
+			if gc.permView.Load() != nil {
+				gc.permView.Store(nil)
+			}
 		}
-		if guild.OwnerID != g.OwnerID && gc.permSnap.Load() != nil {
-			gc.permSnap.Store(nil)
+		if guild.OwnerID != g.OwnerID {
+			if gc.permSnap.Load() != nil {
+				gc.permSnap.Store(nil)
+			}
+			if gc.permView.Load() != nil {
+				gc.permView.Store(nil)
+			}
 		}
 		if guild.Emojis == nil && s.TrackEmojis {
 			guild.Emojis = g.Emojis
@@ -404,6 +416,9 @@ func (s *State) guildAdd(guild *Guild, preserveCreateFields bool) error {
 				gc.membersDirty = false
 				if gc.memberView.Load() != nil {
 					gc.memberView.Store(nil)
+				}
+				if gc.permView.Load() != nil {
+					gc.permView.Store(nil)
 				}
 			}
 		}
@@ -470,26 +485,35 @@ func (s *State) guildAdd(guild *Guild, preserveCreateFields bool) error {
 		}
 
 		if replaceChannels {
-			for _, c := range g.Channels {
-				if c != nil {
-					s.deleteChannelLocked(c.ID)
-				}
-			}
+			// New channels were already overwritten via setChannelLocked above;
+			// delete only IDs absent from the replacement so retained channels
+			// never transiently disappear for concurrent readers.
+			newIDs := make(map[string]struct{}, len(guild.Channels))
 			for _, c := range guild.Channels {
 				if c != nil {
-					s.setChannelLocked(c, gc)
+					newIDs[c.ID] = struct{}{}
+				}
+			}
+			for _, c := range g.Channels {
+				if c != nil {
+					if _, keep := newIDs[c.ID]; !keep {
+						s.deleteChannelLocked(c.ID)
+					}
 				}
 			}
 		}
 		if replaceThreads {
-			for _, t := range g.Threads {
-				if t != nil {
-					s.deleteChannelLocked(t.ID)
-				}
-			}
+			newIDs := make(map[string]struct{}, len(guild.Threads))
 			for _, t := range guild.Threads {
 				if t != nil {
-					s.setChannelLocked(t, gc)
+					newIDs[t.ID] = struct{}{}
+				}
+			}
+			for _, t := range g.Threads {
+				if t != nil {
+					if _, keep := newIDs[t.ID]; !keep {
+						s.deleteChannelLocked(t.ID)
+					}
 				}
 			}
 		}
@@ -509,7 +533,9 @@ func (s *State) guildAdd(guild *Guild, preserveCreateFields bool) error {
 		}
 		gc.guild = guild
 		gc.ownedEpoch = s.externalEpoch.Load()
-		gc.writeEpoch = s.externalWriteEpoch.Load()
+		writeEpoch := s.externalWriteEpoch.Load()
+		gc.writeEpoch = writeEpoch
+		gc.slotEpoch = writeEpoch
 		s.replaceGuildAtSlot(gc, g, guild)
 		return nil
 	}
@@ -559,6 +585,8 @@ func (s *State) GuildRemove(guild *Guild) error {
 	}
 	gc.mu.Lock()
 	old := gc.guild
+	wasDirty := gc.inDirtyList
+	gc.inDirtyList = false
 	gc.removed = true
 	gc.pendingMembers = nil
 	gc.pendingMembersView = nil
@@ -567,8 +595,21 @@ func (s *State) GuildRemove(guild *Guild) error {
 	gc.published.Store(nil)
 	gc.guildView.Store(nil)
 	gc.permSnap.Store(nil)
+	gc.permView.Store(nil)
 	gc.memberView.Store(nil)
 	gc.mu.Unlock()
+	if wasDirty {
+		for i, d := range st.dirtyGuilds {
+			if d == gc {
+				last := len(st.dirtyGuilds) - 1
+				st.dirtyGuilds[i] = st.dirtyGuilds[last]
+				st.dirtyGuilds[last] = nil
+				st.dirtyGuilds = st.dirtyGuilds[:last]
+				s.dirtyGuildCount.Add(-1)
+				break
+			}
+		}
+	}
 	delete(st.guilds, guild.ID)
 	s.deleteAllGuildLocked(guild.ID)
 	if len(st.guilds) == 0 {
@@ -612,26 +653,34 @@ func (s *State) Guild(guildID string) (*Guild, error) {
 		return nil, ErrNilState
 	}
 
-	gc, ok := s.lookupGuildLockFree(guildID)
-	if !ok {
-		return nil, ErrStateNotFound
-	}
-	if g := gc.published.Load(); g != nil {
-		if !gc.readSincePublish.Load() {
-			gc.readSincePublish.Store(true)
+	for {
+		gc, ok := s.lookupGuildLockFree(guildID)
+		if !ok {
+			return nil, ErrStateNotFound
 		}
-		return g, nil
-	}
-	if vs := gc.guildView.Load(); vs != nil {
-		if g := vs.materialized.Load(); g != nil {
+		if g := gc.published.Load(); g != nil {
 			if !gc.readSincePublish.Load() {
 				gc.readSincePublish.Store(true)
 			}
 			return g, nil
 		}
-		return vs.materialize(gc), nil
+		if vs := gc.guildView.Load(); vs != nil {
+			if g := vs.materialized.Load(); g != nil {
+				if !gc.readSincePublish.Load() {
+					gc.readSincePublish.Store(true)
+				}
+				return g, nil
+			}
+			return vs.materialize(gc), nil
+		}
+		g, err := gc.readGuildCold()
+		if err == ErrStateNotFound {
+			if cur, ok := s.lookupGuildLockFree(guildID); ok && cur != gc {
+				continue
+			}
+		}
+		return g, err
 	}
-	return gc.readGuildCold()
 }
 
 func (s *State) presenceAddLocked(guildID string, presence *Presence) error {
@@ -1036,30 +1085,35 @@ func (s *State) Member(guildID, userID string) (*Member, error) {
 		return nil, ErrNilState
 	}
 
-	gc, ok := s.lookupGuildLockFree(guildID)
-	if !ok {
-		return nil, ErrStateNotFound
-	}
+	for {
+		gc, ok := s.lookupGuildLockFree(guildID)
+		if !ok {
+			return nil, ErrStateNotFound
+		}
 
-	if v := gc.memberView.Load(); v != nil {
+		if v := gc.memberView.Load(); v != nil {
+			if member, found := v.lookup(userID); found {
+				return member, nil
+			}
+			return nil, ErrStateNotFound
+		}
+
+		gc.mu.Lock()
+		if gc.removed {
+			gc.mu.Unlock()
+			if cur, exists := s.lookupGuildLockFree(guildID); exists && cur != gc {
+				continue
+			}
+			return nil, ErrStateNotFound
+		}
+		v := gc.publishMemberViewLocked(s)
+		gc.mu.Unlock()
+
 		if member, found := v.lookup(userID); found {
 			return member, nil
 		}
 		return nil, ErrStateNotFound
 	}
-
-	gc.mu.Lock()
-	if gc.removed {
-		gc.mu.Unlock()
-		return nil, ErrStateNotFound
-	}
-	v := gc.publishMemberViewLocked(s)
-	gc.mu.Unlock()
-
-	if member, found := v.lookup(userID); found {
-		return member, nil
-	}
-	return nil, ErrStateNotFound
 }
 
 // RoleAdd adds a role to the current world state, or
@@ -1686,23 +1740,40 @@ outer:
 			removedIDs = append(removedIDs, t.ID)
 		}
 	}
-	var syncedThreads map[string]*Channel
-	if (s.TrackThreadMembers && len(tls.Members) > 0) || (len(removedIDs) > 0 && len(tls.Threads) > 16) {
-		syncedThreads = make(map[string]*Channel, len(tls.Threads))
+	var memberByID map[string]*ThreadMember
+	if s.TrackThreadMembers && len(tls.Members) > 0 {
+		memberByID = make(map[string]*ThreadMember, len(tls.Members))
+		for _, m := range tls.Members {
+			memberByID[m.ID] = m
+		}
+	}
+	var syncedIDs map[string]struct{}
+	if len(removedIDs) > 0 && len(tls.Threads) > 16 {
+		syncedIDs = make(map[string]struct{}, len(tls.Threads))
 	}
 	for _, t := range tls.Threads {
-		if syncedThreads != nil {
-			syncedThreads[t.ID] = t
+		if syncedIDs != nil {
+			syncedIDs[t.ID] = struct{}{}
 		}
 		if !s.TrackThreadMembers {
 			t = threadWithoutMembers(t)
+		} else if memberByID != nil {
+			if m, ok := memberByID[t.ID]; ok {
+				// Populate the caller's thread and publish a finalized copy so
+				// concurrent Channel() readers never observe a half-updated thread.
+				t.Member = m
+				copied := *t
+				copied.Member = m
+				t = &copied
+				delete(memberByID, t.ID)
+			}
 		}
 		s.setChannelLocked(t, gc)
 		kept = append(kept, t)
 	}
 	for _, id := range removedIDs {
-		if syncedThreads != nil {
-			if _, ok := syncedThreads[id]; ok {
+		if syncedIDs != nil {
+			if _, ok := syncedIDs[id]; ok {
 				continue
 			}
 		} else {
@@ -1721,17 +1792,12 @@ outer:
 	}
 	g.Threads = kept
 
-	if s.TrackThreadMembers && len(tls.Members) > 0 {
-		for _, m := range tls.Members {
-			if c, ok := s.channelMap[m.ID]; ok {
-				if synced := syncedThreads[m.ID]; synced != nil {
-					synced.Member = m
-				}
-				copied := *c
-				copied.Member = m
-				s.setChannelLocked(&copied, gc)
-				replaceThreadInGuild(g, c, &copied)
-			}
+	for id, m := range memberByID {
+		if c, ok := s.channelMap[id]; ok {
+			copied := *c
+			copied.Member = m
+			s.setChannelLocked(&copied, gc)
+			replaceThreadInGuild(g, c, &copied)
 		}
 	}
 	if len(g.Threads) < len(threads) {
@@ -2724,40 +2790,22 @@ func (s *State) onReady(se *Session, r *Ready) (err error) {
 
 	for i := range s.stripes {
 		s.stripes[i].mu.Lock()
-		for _, gc := range s.stripes[i].guilds {
-			gc.mu.Lock()
-			gc.removed = true
-			gc.pendingMembers = nil
-			gc.pendingPresences = nil
-			gc.guildView.Store(nil)
-			gc.permSnap.Store(nil)
-			gc.memberView.Store(nil)
-			gc.mu.Unlock()
-		}
-		s.stripes[i].guilds = nil
-		s.stripes[i].dirtyGuilds = nil
 	}
-	s.dirtyGuildCount.Store(0)
 	defer func() {
 		for i := len(s.stripes) - 1; i >= 0; i-- {
 			s.stripes[i].mu.Unlock()
 		}
 	}()
-	s.guildsSnapMu.Lock()
-	s.allGuilds = nil
-	s.guildsSnap.Store(nil)
-	s.guildsSnapMu.Unlock()
-	for i := range s.chanStripes {
-		cs := &s.chanStripes[i]
-		cs.mu.Lock()
-		cs.cells = nil
-		cs.snap.Store(nil)
-		cs.mu.Unlock()
-	}
-	s.publishedChanStripes.Store(0)
 
-	s.activeStripes = 0
-	s.channelMap = make(map[string]*Channel)
+	// Collect old guild caches to mark removed after the replacement snapshots
+	// are swapped in, preventing concurrent lock-free readers from observing an
+	// intermediate empty cache for guilds/channels retained across READY.
+	var oldGuilds []*guildCache
+	for i := range s.stripes {
+		for _, gc := range s.stripes[i].guilds {
+			oldGuilds = append(oldGuilds, gc)
+		}
+	}
 
 	// We must track at least the current user for Voice, even
 	// if state is disabled, store the bare essentials.
@@ -2769,9 +2817,43 @@ func (s *State) onReady(se *Session, r *Ready) (err error) {
 			Shard:       r.Shard,
 			Application: r.Application,
 		}
-
 		s.Ready = ready
-
+		s.syncCachedUserIDLocked()
+		s.guildsSnapMu.Lock()
+		s.allGuilds = nil
+		s.guildsSnap.Store(&emptyGuildMap)
+		s.guildsSnapMu.Unlock()
+		for i := range s.chanStripes {
+			cs := &s.chanStripes[i]
+			cs.mu.Lock()
+			cs.cells = nil
+			cs.snap.Store(&emptyChanMap)
+			cs.mu.Unlock()
+		}
+		s.publishedChanStripes.Store(0)
+		s.activeChanStripes = 0
+		s.activeStripes = 0
+		s.dirtyGuildCount.Store(0)
+		s.channelMap = make(map[string]*Channel)
+		for i := range s.stripes {
+			s.stripes[i].guilds = nil
+			s.stripes[i].dirtyGuilds = nil
+		}
+		for _, gc := range oldGuilds {
+			gc.mu.Lock()
+			gc.removed = true
+			gc.inDirtyList = false
+			gc.pendingMembers = nil
+			gc.pendingMembersView = nil
+			gc.pendingPresences = nil
+			gc.pendingPresencesView = nil
+			gc.published.Store(nil)
+			gc.guildView.Store(nil)
+			gc.permSnap.Store(nil)
+			gc.permView.Store(nil)
+			gc.memberView.Store(nil)
+			gc.mu.Unlock()
+		}
 		return nil
 	}
 
@@ -2787,58 +2869,126 @@ func (s *State) onReady(se *Session, r *Ready) (err error) {
 	if !s.TrackChannels {
 		ready.PrivateChannels = nil
 	}
-	s.Ready = ready
 
 	readEpoch := s.externalEpoch.Load()
 	writeEpoch := s.externalWriteEpoch.Load()
-	allGuilds := make(map[string]*guildCache, len(s.Guilds))
+	var (
+		newStripeGuilds      [stateStripeCount]map[string]*guildCache
+		newChanCells         [stateStripeCount]map[string]chanEntry
+		newActiveStripes     uint64
+		newActiveChanStripes uint64
+		newChannelMap        = make(map[string]*Channel)
+		newAllGuilds         = make(map[string]*guildCache, len(ready.Guilds))
+	)
+	stageChannel := func(c *Channel, gc *guildCache) {
+		newChannelMap[c.ID] = c
+		cIdx := stateStripeIndex(c.ID)
+		if newChanCells[cIdx] == nil {
+			newChanCells[cIdx] = make(map[string]chanEntry)
+		}
+		newChanCells[cIdx][c.ID] = makeChanEntry(c, gc)
+		newActiveChanStripes |= uint64(1) << cIdx
+	}
 
-	for i, g := range s.Guilds {
+	for i, g := range ready.Guilds {
 		if g == nil {
 			continue
 		}
 		idx := stateStripeIndex(g.ID)
-		st := &s.stripes[idx]
-		if st.guilds == nil {
-			st.guilds = make(map[string]*guildCache)
+		if newStripeGuilds[idx] == nil {
+			newStripeGuilds[idx] = make(map[string]*guildCache)
 		}
 		slot := i
-		if prev, exists := st.guilds[g.ID]; exists {
+		if prev, exists := newStripeGuilds[idx][g.ID]; exists {
 			// Keep the first index, which is the one replaceGuild's scan finds.
 			slot = prev.guildSlot
 		}
-		gc := newGuildCache(g, st, slot, s.TrackMembers, s.TrackPresences, readEpoch, writeEpoch)
-		st.guilds[g.ID] = gc
-		allGuilds[g.ID] = gc
-		s.activeStripes |= uint64(1) << idx
+		gc := newGuildCache(g, &s.stripes[idx], slot, s.TrackMembers, s.TrackPresences, readEpoch, writeEpoch)
+		newStripeGuilds[idx][g.ID] = gc
+		newAllGuilds[g.ID] = gc
+		newActiveStripes |= uint64(1) << idx
 
 		for _, c := range g.Channels {
-			if c == nil {
-				continue
+			if c != nil {
+				stageChannel(c, gc)
 			}
-			s.setChannelLocked(c, gc)
 		}
-
 		for _, t := range g.Threads {
-			if t == nil {
-				continue
+			if t != nil {
+				stageChannel(t, gc)
 			}
-			s.setChannelLocked(t, gc)
+		}
+	}
+	if s.TrackChannels {
+		for _, c := range ready.PrivateChannels {
+			if c != nil {
+				stageChannel(c, nil)
+			}
 		}
 	}
 
+	// Publish replacement state atomically before invalidating old caches.
+	s.Ready = ready
+	s.syncCachedUserIDLocked()
+	s.channelMap = newChannelMap
+	s.activeStripes = newActiveStripes
+	s.activeChanStripes = newActiveChanStripes
+	s.dirtyGuildCount.Store(0)
+	for i := range s.stripes {
+		s.stripes[i].guilds = newStripeGuilds[i]
+		s.stripes[i].dirtyGuilds = nil
+	}
+
 	s.guildsSnapMu.Lock()
-	s.allGuilds = allGuilds
-	s.guildsSnap.Store(nil)
+	s.allGuilds = newAllGuilds
+	if len(newAllGuilds) == 0 {
+		s.guildsSnap.Store(&emptyGuildMap)
+	} else {
+		snap := newAllGuilds
+		// Clone only if future mutations touch s.allGuilds; make a distinct map
+		// so s.allGuilds remains writer-private.
+		snapCopy := make(map[string]*guildCache, len(snap))
+		for k, v := range snap {
+			snapCopy[k] = v
+		}
+		s.guildsSnap.Store(&snapCopy)
+	}
 	s.guildsSnapMu.Unlock()
 
-	if s.TrackChannels {
-		for _, c := range s.PrivateChannels {
-			if c == nil {
-				continue
+	var pubChans uint64
+	for i := range s.chanStripes {
+		cs := &s.chanStripes[i]
+		cs.mu.Lock()
+		cs.cells = newChanCells[i]
+		cs.metaWriteEpoch = writeEpoch
+		if len(cs.cells) == 0 {
+			cs.snap.Store(&emptyChanMap)
+		} else {
+			snapCopy := make(map[string]chanEntry, len(cs.cells))
+			for k, v := range cs.cells {
+				snapCopy[k] = v
 			}
-			s.setChannelLocked(c, nil)
+			cs.snap.Store(&snapCopy)
+			pubChans |= uint64(1) << i
 		}
+		cs.mu.Unlock()
+	}
+	s.publishedChanStripes.Store(pubChans)
+
+	for _, gc := range oldGuilds {
+		gc.mu.Lock()
+		gc.removed = true
+		gc.inDirtyList = false
+		gc.pendingMembers = nil
+		gc.pendingMembersView = nil
+		gc.pendingPresences = nil
+		gc.pendingPresencesView = nil
+		gc.published.Store(nil)
+		gc.guildView.Store(nil)
+		gc.permSnap.Store(nil)
+		gc.permView.Store(nil)
+		gc.memberView.Store(nil)
+		gc.mu.Unlock()
 	}
 
 	return nil
@@ -2934,8 +3084,11 @@ func (s *State) OnInterface(se *Session, i interface{}) (err error) {
 		defer s.unlockGuildWrite(gc, st, fullLock)
 		g := gc.beginOpLocked(s)
 		defer gc.endOpLocked()
-		existingMember, _ := gc.getMemberLocked(t.User.ID)
-		isNew := !s.TrackMembers || existingMember.member == nil
+		isNew := true
+		if s.TrackMembers {
+			existingMember, _ := gc.getMemberLocked(t.User.ID)
+			isNew = existingMember.member == nil
+		}
 		if isNew {
 			g.MemberCount++
 		}
@@ -3498,6 +3651,7 @@ func (s *State) OnInterface(se *Session, i interface{}) (err error) {
 		user := *t.User
 		s.RWMutex.Lock()
 		s.User = &user
+		s.syncCachedUserIDLocked()
 		s.RWMutex.Unlock()
 	}
 
@@ -3541,19 +3695,16 @@ func (s *State) UserChannelPermissions(userID, channelID string) (apermissions i
 		return 0, ErrStateNotFound
 	}
 	if cEntry.simplePerm && cEntry.gc != nil {
-		gc := cEntry.gc
-		v := gc.memberView.Load()
-		permSnap := gc.permSnap.Load()
-		if v != nil && permSnap != nil {
-			mEntry, found := v.lookupEntry(userID)
+		if pv := cEntry.gc.permView.Load(); pv != nil {
+			mEntry, found := pv.members.lookupEntry(userID)
 			if !found {
 				return 0, ErrStateNotFound
 			}
 			if mEntry.roleCount >= 0 {
-				apermissions = memberPermissionsSimple(permSnap, userID, mEntry.roleCount, mEntry.firstRole, cEntry.everyoneDeny, cEntry.everyoneAllow)
+				apermissions = memberPermissionsSimple(pv.perms, userID, mEntry.roleCount, mEntry.firstRole, cEntry.everyoneDeny, cEntry.everyoneAllow)
 				return finalizeChannelPermissions(apermissions, nil, ChannelType(cEntry.chanType), false), nil
 			}
-			apermissions = memberPermissionsFromSnapshot(permSnap, cEntry.ch, userID, mEntry.member.Roles)
+			apermissions = memberPermissionsSimpleRoles(pv.perms, userID, mEntry.member.Roles, cEntry.everyoneDeny, cEntry.everyoneAllow)
 			return finalizeChannelPermissions(apermissions, mEntry.member, ChannelType(cEntry.chanType), false), nil
 		}
 	}
@@ -3563,45 +3714,47 @@ func (s *State) UserChannelPermissions(userID, channelID string) (apermissions i
 		return
 	}
 
-	v := gc.memberView.Load()
-	permSnap := gc.permSnap.Load()
-	if v == nil || permSnap == nil {
+	pv := gc.permView.Load()
+	if pv == nil {
 		gc.mu.Lock()
 		if gc.removed {
 			gc.mu.Unlock()
 			return 0, ErrStateNotFound
 		}
-		if v == nil {
-			v = gc.publishMemberViewLocked(s)
-		}
-		if permSnap == nil {
-			permSnap = gc.permSnap.Load()
-			if permSnap == nil {
-				permSnap = buildGuildPermSnapshot(gc.guild)
-				gc.permSnap.Store(permSnap)
-			}
-		}
+		pv = gc.publishPermViewLocked(s)
 		gc.mu.Unlock()
 	}
 
-	entry, ok := v.lookupEntry(userID)
+	entry, ok := pv.members.lookupEntry(userID)
 	if !ok {
+		return 0, ErrStateNotFound
+	}
+
+	// Synchronize reads of mutable channel fields (PermissionOverwrites/Flags)
+	// against external State.Lock() mutations on the non-simple fallback path.
+	gc.mu.RLock()
+	if gc.removed {
+		gc.mu.RUnlock()
 		return 0, ErrStateNotFound
 	}
 	var member *Member
 	if entry.roleCount >= 0 {
-		apermissions = memberPermissionsFromSnapshotInline(permSnap, channel, userID, entry.roleCount, entry.firstRole)
+		apermissions = memberPermissionsFromSnapshotInline(pv.perms, channel, userID, entry.roleCount, entry.firstRole)
 	} else {
 		member = entry.member
-		apermissions = memberPermissionsFromSnapshot(permSnap, channel, userID, member.Roles)
+		apermissions = memberPermissionsFromSnapshot(pv.perms, channel, userID, member.Roles)
 	}
-
-	if channel.Flags&ChannelFlagObfuscated != 0 && apermissions&PermissionAdministrator == 0 {
+	obfuscated := channel.Flags&ChannelFlagObfuscated != 0
+	chanType := channel.Type
+	if obfuscated && apermissions&PermissionAdministrator == 0 {
 		if obfuscatedPermissionsUnknown(channel, apermissions, userID, s.currentUserID()) {
+			gc.mu.RUnlock()
 			return 0, ErrChannelObfuscated
 		}
 	}
-	apermissions = finalizeChannelPermissions(apermissions, member, channel.Type, thread)
+	gc.mu.RUnlock()
+
+	apermissions = finalizeChannelPermissions(apermissions, member, chanType, thread)
 	return
 }
 
@@ -3619,7 +3772,18 @@ func (s *State) MessagePermissions(message *Message) (apermissions int64, err er
 		return 0, ErrMessageIncompletePermissions
 	}
 
-	channel, gc, thread, err := s.permissionContext(message.ChannelID)
+	cEntry, ok := s.lookupChanEntry(message.ChannelID)
+	if !ok || cEntry.ch == nil {
+		return 0, ErrStateNotFound
+	}
+	if cEntry.simplePerm && cEntry.gc != nil {
+		if permSnap := cEntry.gc.permSnap.Load(); permSnap != nil {
+			apermissions = memberPermissionsSimpleRoles(permSnap, message.Author.ID, message.Member.Roles, cEntry.everyoneDeny, cEntry.everyoneAllow)
+			return finalizeChannelPermissions(apermissions, message.Member, ChannelType(cEntry.chanType), false), nil
+		}
+	}
+
+	channel, gc, thread, err := s.permissionContextFromEntry(cEntry)
 	if err != nil {
 		return
 	}
@@ -3638,14 +3802,23 @@ func (s *State) MessagePermissions(message *Message) (apermissions int64, err er
 		}
 		gc.mu.Unlock()
 	}
-	apermissions = memberPermissionsFromSnapshot(permSnap, channel, message.Author.ID, message.Member.Roles)
 
+	gc.mu.RLock()
+	if gc.removed {
+		gc.mu.RUnlock()
+		return 0, ErrStateNotFound
+	}
+	apermissions = memberPermissionsFromSnapshot(permSnap, channel, message.Author.ID, message.Member.Roles)
+	chanType := channel.Type
 	if channel.Flags&ChannelFlagObfuscated != 0 && apermissions&PermissionAdministrator == 0 {
 		if obfuscatedPermissionsUnknown(channel, apermissions, message.Author.ID, s.currentUserID()) {
+			gc.mu.RUnlock()
 			return 0, ErrChannelObfuscated
 		}
 	}
-	apermissions = finalizeChannelPermissions(apermissions, message.Member, channel.Type, thread)
+	gc.mu.RUnlock()
+
+	apermissions = finalizeChannelPermissions(apermissions, message.Member, chanType, thread)
 	return
 }
 
@@ -3654,9 +3827,13 @@ func (s *State) currentUserID() string {
 	if s == nil {
 		return ""
 	}
+	if p := s.cachedUserID.Load(); p != nil {
+		return *p
+	}
 	s.RWMutex.RLock()
-	defer s.RWMutex.RUnlock()
-	return s.userID()
+	id := s.userID()
+	s.RWMutex.RUnlock()
+	return id
 }
 
 // userID requires State.RWMutex.RLock or Lock.
@@ -3665,15 +3842,6 @@ func (s *State) userID() string {
 		return ""
 	}
 	return s.User.ID
-}
-
-func (s *State) permissionContext(channelID string) (channel *Channel, gc *guildCache, thread bool, err error) {
-	entry, ok := s.lookupChanEntry(channelID)
-	if !ok || entry.ch == nil {
-		err = ErrStateNotFound
-		return
-	}
-	return s.permissionContextFromEntry(entry)
 }
 
 func (s *State) permissionContextFromEntry(entry chanEntry) (channel *Channel, gc *guildCache, thread bool, err error) {

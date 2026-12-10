@@ -227,7 +227,7 @@ func buildContentionFixture(tb testing.TB) *contentionFixture {
 	}
 }
 
-func runContentionWindow(b *testing.B, fx *contentionFixture, window time.Duration, paceEventsPerSec int) (readsPerSec, writesPerSec, p50ns, p99ns float64) {
+func runContentionWindow(b *testing.B, fx *contentionFixture, window time.Duration, paceEventsPerSec int) (readsPerSec, writesPerSec float64, samples []int64) {
 	b.Helper()
 
 	var (
@@ -237,8 +237,8 @@ func runContentionWindow(b *testing.B, fx *contentionFixture, window time.Durati
 		readerWG  sync.WaitGroup
 		writerWG  sync.WaitGroup
 		samplesMu sync.Mutex
-		samples   = make([]int64, 0, contentionReaders*4096)
 	)
+	samples = make([]int64, 0, contentionReaders*4096)
 
 	// Start 64 concurrent reader goroutines calling Guild, Member, Channel, and UserChannelPermissions.
 	readerWG.Add(contentionReaders)
@@ -257,8 +257,9 @@ func runContentionWindow(b *testing.B, fx *contentionFixture, window time.Durati
 				uid := uids[rng.IntN(len(uids))]
 				cid := fx.channelIDs[gIdx*contentionChannelsPerGuild+rng.IntN(contentionChannelsPerGuild)]
 
-				// Sample every 16th read latency to keep timing overhead tiny.
-				measure := (localOps & 15) == 0
+				// Sample every 16th read while rotating across all 4 operations
+				// (Guild, Member, Channel, UserChannelPermissions) equally.
+				measure := (localOps & 15) == ((localOps >> 4) & 3)
 				var start time.Time
 				if measure {
 					start = time.Now()
@@ -340,14 +341,23 @@ func runContentionWindow(b *testing.B, fx *contentionFixture, window time.Durati
 
 	readsPerSec = float64(readOps.Load()) / elapsed
 	writesPerSec = float64(writeOps.Load()) / elapsed
+	return readsPerSec, writesPerSec, samples
+}
 
-	if len(samples) > 0 {
-		slices.Sort(samples)
-		p50ns = float64(samples[len(samples)/2])
-		p99Idx := int(float64(len(samples)-1) * 0.99)
-		p99ns = float64(samples[p99Idx])
+func reportContentionMetrics(b *testing.B, sumReads, sumWrites float64, allSamples []int64) {
+	b.Helper()
+	n := float64(b.N)
+	var p50ns, p99ns float64
+	if len(allSamples) > 0 {
+		slices.Sort(allSamples)
+		p50ns = float64(allSamples[len(allSamples)/2])
+		p99Idx := int(float64(len(allSamples)-1) * 0.99)
+		p99ns = float64(allSamples[p99Idx])
 	}
-	return readsPerSec, writesPerSec, p50ns, p99ns
+	b.ReportMetric(sumReads/n, "reads/s")
+	b.ReportMetric(sumWrites/n, "writes/s")
+	b.ReportMetric(p50ns, "read-p50-ns")
+	b.ReportMetric(p99ns, "read-p99-ns")
 }
 
 // BenchmarkStateContentionPaced5k measures Target 8: 64 readers calling
@@ -357,23 +367,19 @@ func BenchmarkStateContentionPaced5k(b *testing.B) {
 	fx := buildContentionFixture(b)
 	const window = 1 * time.Second
 
-	var sumReads, sumWrites, sumP50, sumP99 float64
+	var sumReads, sumWrites float64
+	var allSamples []int64
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		r, w, p50, p99 := runContentionWindow(b, fx, window, contentionTargetWriteRate)
+		r, w, samples := runContentionWindow(b, fx, window, contentionTargetWriteRate)
 		sumReads += r
 		sumWrites += w
-		sumP50 += p50
-		sumP99 += p99
+		allSamples = append(allSamples, samples...)
 	}
 	b.StopTimer()
 
-	n := float64(b.N)
-	b.ReportMetric(sumReads/n, "reads/s")
-	b.ReportMetric(sumWrites/n, "writes/s")
-	b.ReportMetric(sumP50/n, "read-p50-ns")
-	b.ReportMetric(sumP99/n, "read-p99-ns")
+	reportContentionMetrics(b, sumReads, sumWrites, allSamples)
 }
 
 // BenchmarkStateContentionMaxWriter measures Target 9: writer throughput and
@@ -383,21 +389,17 @@ func BenchmarkStateContentionMaxWriter(b *testing.B) {
 	fx := buildContentionFixture(b)
 	const window = 1 * time.Second
 
-	var sumReads, sumWrites, sumP50, sumP99 float64
+	var sumReads, sumWrites float64
+	var allSamples []int64
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		r, w, p50, p99 := runContentionWindow(b, fx, window, 0)
+		r, w, samples := runContentionWindow(b, fx, window, 0)
 		sumReads += r
 		sumWrites += w
-		sumP50 += p50
-		sumP99 += p99
+		allSamples = append(allSamples, samples...)
 	}
 	b.StopTimer()
 
-	n := float64(b.N)
-	b.ReportMetric(sumReads/n, "reads/s")
-	b.ReportMetric(sumWrites/n, "writes/s")
-	b.ReportMetric(sumP50/n, "read-p50-ns")
-	b.ReportMetric(sumP99/n, "read-p99-ns")
+	reportContentionMetrics(b, sumReads, sumWrites, allSamples)
 }
