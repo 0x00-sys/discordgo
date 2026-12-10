@@ -198,6 +198,10 @@ func TestStateSnapshotImmutabilityStress(t *testing.T) {
 	// State.Member, State.Presence, State.Role, State.Emoji, State.VoiceState,
 	// State.UserChannelPermissions, and continuous verification of held snapshots.
 	readerWG.Add(8)
+	defer func() {
+		stop.Store(true)
+		readerWG.Wait()
+	}()
 	for r := range 8 {
 		readerID := r
 		go func() {
@@ -712,5 +716,152 @@ func TestStateO1LookupParityAfterSwapRemove(t *testing.T) {
 		if err != nil || cached != p {
 			t.Fatalf("State.Presence(%s) = %p, %v; want %p", p.User.ID, cached, err, p)
 		}
+	}
+}
+
+func TestStateDuplicateEntryLookupAndRemovalConsistency(t *testing.T) {
+	state := NewState()
+	session := &Session{StateEnabled: true, State: state}
+
+	if err := state.GuildAdd(&Guild{
+		ID: "g1",
+		Members: []*Member{
+			{GuildID: "g1", Nick: "first-member", User: &User{ID: "u1"}},
+			{GuildID: "g1", Nick: "second-member", User: &User{ID: "u1"}},
+		},
+		Presences: []*Presence{
+			{User: &User{ID: "u1"}, Status: StatusOnline},
+			{User: &User{ID: "u1"}, Status: StatusIdle},
+			{User: &User{ID: ""}, Status: StatusDoNotDisturb},
+		},
+		Roles: []*Role{
+			{ID: "r1", Name: "first-role"},
+			{ID: "r1", Name: "second-role"},
+		},
+		VoiceStates: []*VoiceState{
+			{GuildID: "g1", ChannelID: "c1", UserID: "u1"},
+			{GuildID: "g1", ChannelID: "c2", UserID: "u1"},
+		},
+	}); err != nil {
+		t.Fatalf("GuildAdd: %v", err)
+	}
+
+	// Empty-ID presence lookup must behave consistently before and after State.Lock.
+	pEmptyBefore, err := state.Presence("g1", "")
+	if err != nil || pEmptyBefore.Status != StatusDoNotDisturb {
+		t.Fatalf("Presence(empty) before Lock = %+v, %v", pEmptyBefore, err)
+	}
+
+	// Duplicate member lookup must match before and after an untouched State.Lock.
+	mBefore, err := state.Member("g1", "u1")
+	if err != nil || mBefore.Nick != "second-member" {
+		t.Fatalf("Member before Lock = %+v, %v; want second-member", mBefore, err)
+	}
+	state.Lock()
+	_ = len(state.Guilds)
+	state.Unlock()
+	mAfter, err := state.Member("g1", "u1")
+	if err != nil || mAfter.Nick != "second-member" {
+		t.Fatalf("Member after Lock = %+v, %v; want second-member", mAfter, err)
+	}
+	pEmptyAfter, err := state.Presence("g1", "")
+	if err != nil || pEmptyAfter.Status != StatusDoNotDisturb {
+		t.Fatalf("Presence(empty) after Lock = %+v, %v", pEmptyAfter, err)
+	}
+
+	// Removing one duplicate role, presence, member, or voice state must keep the
+	// surviving duplicate discoverable, and removing the second must return ErrStateNotFound.
+	if err := state.RoleRemove("g1", "r1"); err != nil {
+		t.Fatalf("RoleRemove #1: %v", err)
+	}
+	rSurv, err := state.Role("g1", "r1")
+	if err != nil || rSurv.Name != "second-role" {
+		t.Fatalf("Role after removing first duplicate = %+v, %v; want second-role", rSurv, err)
+	}
+	if err := state.RoleRemove("g1", "r1"); err != nil {
+		t.Fatalf("RoleRemove #2: %v", err)
+	}
+	if _, err := state.Role("g1", "r1"); err != ErrStateNotFound {
+		t.Fatalf("Role after removing both duplicates = %v; want ErrStateNotFound", err)
+	}
+
+	if err := state.PresenceRemove("g1", &Presence{User: &User{ID: "u1"}}); err != nil {
+		t.Fatalf("PresenceRemove #1: %v", err)
+	}
+	pSurv, err := state.Presence("g1", "u1")
+	if err != nil || pSurv.Status != StatusIdle {
+		t.Fatalf("Presence after removing first duplicate = %+v, %v; want StatusIdle", pSurv, err)
+	}
+	if err := state.PresenceRemove("g1", &Presence{User: &User{ID: "u1"}}); err != nil {
+		t.Fatalf("PresenceRemove #2: %v", err)
+	}
+	if _, err := state.Presence("g1", "u1"); err != ErrStateNotFound {
+		t.Fatalf("Presence after removing both duplicates = %v; want ErrStateNotFound", err)
+	}
+
+	if err := state.MemberRemove(&Member{GuildID: "g1", User: &User{ID: "u1"}}); err != nil {
+		t.Fatalf("MemberRemove #1: %v", err)
+	}
+	mSurv, err := state.Member("g1", "u1")
+	if err != nil || mSurv.Nick != "second-member" {
+		t.Fatalf("Member after removing first duplicate = %+v, %v; want second-member", mSurv, err)
+	}
+	if err := state.MemberRemove(&Member{GuildID: "g1", User: &User{ID: "u1"}}); err != nil {
+		t.Fatalf("MemberRemove #2: %v", err)
+	}
+	if _, err := state.Member("g1", "u1"); err != ErrStateNotFound {
+		t.Fatalf("Member after removing both duplicates = %v; want ErrStateNotFound", err)
+	}
+
+	if err := state.OnInterface(session, &VoiceStateUpdate{
+		VoiceState: &VoiceState{GuildID: "g1", ChannelID: "", UserID: "u1"},
+	}); err != nil {
+		t.Fatalf("VoiceStateUpdate remove #1: %v", err)
+	}
+	vsSurv, err := state.VoiceState("g1", "u1")
+	if err != nil || vsSurv.ChannelID != "c2" {
+		t.Fatalf("VoiceState after removing first duplicate = %+v, %v; want c2", vsSurv, err)
+	}
+	if err := state.OnInterface(session, &VoiceStateUpdate{
+		VoiceState: &VoiceState{GuildID: "g1", ChannelID: "", UserID: "u1"},
+	}); err != nil {
+		t.Fatalf("VoiceStateUpdate remove #2: %v", err)
+	}
+	if _, err := state.VoiceState("g1", "u1"); err != ErrStateNotFound {
+		t.Fatalf("VoiceState after removing both duplicates = %v; want ErrStateNotFound", err)
+	}
+}
+
+func TestStateVoiceStateBeforeUpdateAfterExternalLockMutation(t *testing.T) {
+	state := NewState()
+	session := &Session{StateEnabled: true, State: state}
+
+	if err := state.GuildAdd(&Guild{
+		ID:          "g1",
+		VoiceStates: []*VoiceState{{GuildID: "g1", ChannelID: "chan-a", UserID: "u1"}},
+	}); err != nil {
+		t.Fatalf("GuildAdd: %v", err)
+	}
+
+	// Prime the lazy voiceStates index first.
+	if err := state.OnInterface(session, &VoiceStateUpdate{
+		VoiceState: &VoiceState{GuildID: "g1", ChannelID: "chan-a", UserID: "u1"},
+	}); err != nil {
+		t.Fatalf("VoiceStateUpdate prime: %v", err)
+	}
+
+	// External caller updates VoiceStates directly under State.Lock().
+	state.Lock()
+	state.Guilds[0].VoiceStates = []*VoiceState{{GuildID: "g1", ChannelID: "chan-b", UserID: "u1"}}
+	state.Unlock()
+
+	upd := &VoiceStateUpdate{
+		VoiceState: &VoiceState{GuildID: "g1", ChannelID: "chan-c", UserID: "u1"},
+	}
+	if err := state.OnInterface(session, upd); err != nil {
+		t.Fatalf("VoiceStateUpdate: %v", err)
+	}
+	if upd.BeforeUpdate == nil || upd.BeforeUpdate.ChannelID != "chan-b" {
+		t.Fatalf("BeforeUpdate = %+v; want chan-b", upd.BeforeUpdate)
 	}
 }

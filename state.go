@@ -46,6 +46,10 @@ var ErrChannelObfuscated = errors.New("channel is obfuscated, unable to determin
 // A State contains the current known state.
 // As discord sends this in a READY blob, it seems reasonable to simply
 // use that struct as the data store.
+//
+// Callers inspecting exported State fields directly must synchronize via
+// State.RLock/State.Lock/State.TryRLock/State.TryLock/State.RLocker rather
+// than bypassing them through the embedded sync.RWMutex field directly.
 type State struct {
 	sync.RWMutex
 	Ready
@@ -746,7 +750,7 @@ func (s *State) Presence(guildID, userID string) (*Presence, error) {
 		return nil, ErrStateNotFound
 	}
 
-	if gc.presences != nil && !gc.presencesDirty && !s.externalWriteObserved.Load() && gc.writeEpoch == s.externalWriteEpoch {
+	if userID != "" && gc.presences != nil && !gc.presencesDirty && !s.externalWriteObserved.Load() && gc.writeEpoch == s.externalWriteEpoch {
 		if entry, ok := gc.presences[userID]; ok {
 			return entry.presence, nil
 		}
@@ -3212,6 +3216,7 @@ func (s *State) OnInterface(se *Session, i interface{}) (err error) {
 			if !ok {
 				return ErrStateNotFound
 			}
+			gc.observeExposureLocked(s)
 			index := gc.ensureVoiceStatesIndex()
 			if entry, exists := index[t.UserID]; exists && entry.state != nil {
 				oldCopy := *entry.state

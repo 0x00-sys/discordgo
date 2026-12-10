@@ -60,12 +60,15 @@ type guildCache struct {
 	// Backing slices retaining spare capacity while guild.Members / guild.Presences
 	// are always sliced to [:len:len] so exposed snapshots cannot see or race with
 	// future appends into spare capacity.
-	membersBacking      []*Member
-	membersAppendable   bool
-	membersDirty        bool
-	presencesBacking    []*Presence
-	presencesAppendable bool
-	presencesDirty      bool
+	membersBacking           []*Member
+	membersAppendable        bool
+	membersDirty             bool
+	membersHasDuplicates     bool
+	presencesBacking         []*Presence
+	presencesAppendable      bool
+	presencesDirty           bool
+	presencesHasDuplicates   bool
+	voiceStatesHasDuplicates bool
 
 	// O(1) lookup and slot-hint indices. Slot hints are always verified before use.
 	members     map[string]memberEntry
@@ -87,6 +90,8 @@ func (l stateRLocker) Unlock() { l.s.RUnlock() }
 // RLock acquires a shared read lock on State and marks any currently cached
 // guild snapshots as potentially observed by callers inspecting State.Guilds
 // directly, ensuring later mutations copy before modifying them.
+// Callers locking State directly must use State.RLock/Lock/TryRLock/TryLock/RLocker
+// rather than bypassing them via the embedded State.RWMutex field.
 func (s *State) RLock() {
 	s.RWMutex.RLock()
 	if !s.externalReadObserved.Load() {
@@ -178,37 +183,45 @@ func newGuildCache(guild *Guild, trackMembers, trackPresences bool, epoch, write
 
 func (gc *guildCache) rebuildMembers(list []*Member) {
 	members := make(map[string]memberEntry, len(list))
+	hasDup := false
 	for i, m := range list {
 		if m == nil || m.User == nil {
 			continue
 		}
 		if prev, exists := members[m.User.ID]; exists {
 			members[m.User.ID] = memberEntry{member: m, slot: prev.slot}
+			hasDup = true
 		} else {
 			members[m.User.ID] = memberEntry{member: m, slot: i}
 		}
 	}
 	gc.members = members
 	gc.membersDirty = false
+	gc.membersHasDuplicates = hasDup
 }
 
 func (gc *guildCache) rebuildPresences(list []*Presence) {
 	if len(list) == 0 {
 		gc.presences = nil
 		gc.presencesDirty = false
+		gc.presencesHasDuplicates = false
 		return
 	}
 	presences := make(map[string]presenceEntry, len(list))
+	hasDup := false
 	for i, p := range list {
 		if p == nil || p.User == nil || p.User.ID == "" {
 			continue
 		}
 		if _, exists := presences[p.User.ID]; !exists {
 			presences[p.User.ID] = presenceEntry{presence: p, slot: i}
+		} else {
+			hasDup = true
 		}
 	}
 	gc.presences = presences
 	gc.presencesDirty = false
+	gc.presencesHasDuplicates = hasDup
 }
 
 func (gc *guildCache) ensureMembersIndexLocked() map[string]memberEntry {
@@ -230,8 +243,9 @@ func (gc *guildCache) lookupMemberRLocked(s *State, userID string) (*Member, boo
 		entry, ok := gc.members[userID]
 		return entry.member, ok
 	}
-	for _, m := range gc.guild.Members {
-		if m != nil && m.User != nil && m.User.ID == userID {
+	// Scan from the end to match rebuildMembers' last-member-wins semantics for duplicate IDs.
+	for i := len(gc.guild.Members) - 1; i >= 0; i-- {
+		if m := gc.guild.Members[i]; m != nil && m.User != nil && m.User.ID == userID {
 			return m, true
 		}
 	}
@@ -277,15 +291,19 @@ func (gc *guildCache) ensureVoiceStatesIndex() map[string]voiceStateEntry {
 		return gc.voiceStates
 	}
 	states := make(map[string]voiceStateEntry, len(gc.guild.VoiceStates))
+	hasDup := false
 	for i, vs := range gc.guild.VoiceStates {
 		if vs == nil {
 			continue
 		}
 		if _, exists := states[vs.UserID]; !exists {
 			states[vs.UserID] = voiceStateEntry{state: vs, slot: i}
+		} else {
+			hasDup = true
 		}
 	}
 	gc.voiceStates = states
+	gc.voiceStatesHasDuplicates = hasDup
 	return states
 }
 
@@ -567,6 +585,21 @@ func (gc *guildCache) removeMemberLocked(s *State, userID string) (*Member, erro
 	members = members[:last]
 	gc.membersBacking = members
 	gc.guild.Members = members[:last:last]
+	if gc.membersHasDuplicates {
+		firstSlot := -1
+		var lastMatch *Member
+		for i, m := range members {
+			if m != nil && m.User != nil && m.User.ID == userID {
+				if firstSlot < 0 {
+					firstSlot = i
+				}
+				lastMatch = m
+			}
+		}
+		if firstSlot >= 0 {
+			gc.members[userID] = memberEntry{member: lastMatch, slot: firstSlot}
+		}
+	}
 	return entry.member, nil
 }
 
@@ -652,6 +685,14 @@ func (gc *guildCache) removePresenceLocked(s *State, userID string) error {
 	presences = presences[:last]
 	gc.presencesBacking = presences
 	gc.guild.Presences = presences[:last:last]
+	if gc.presencesHasDuplicates {
+		for i, p := range presences {
+			if p != nil && p.User != nil && p.User.ID == userID {
+				gc.presences[userID] = presenceEntry{presence: p, slot: i}
+				break
+			}
+		}
+	}
 	return nil
 }
 
@@ -815,6 +856,12 @@ func (gc *guildCache) removeRoleLocked(s *State, roleID string) error {
 	gc.guild.Roles = roles
 	for i := slot; i < len(roles); i++ {
 		if r := roles[i]; r != nil {
+			if r.ID == roleID {
+				if _, exists := index[roleID]; !exists {
+					index[roleID] = roleEntry{role: r, slot: i}
+				}
+				continue
+			}
 			if cur, exists := index[r.ID]; exists && cur.role == r {
 				cur.slot = i
 				index[r.ID] = cur
@@ -912,7 +959,16 @@ func (gc *guildCache) updateVoiceStateLocked(s *State, update *VoiceStateUpdate)
 			}
 		}
 		states[last] = nil
-		gc.guild.VoiceStates = states[:last]
+		states = states[:last]
+		gc.guild.VoiceStates = states
+		if gc.voiceStatesHasDuplicates {
+			for i, st := range states {
+				if st != nil && st.UserID == update.UserID {
+					index[update.UserID] = voiceStateEntry{state: st, slot: i}
+					break
+				}
+			}
+		}
 		return
 	}
 
