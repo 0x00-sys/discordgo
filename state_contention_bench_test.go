@@ -234,13 +234,16 @@ func runContentionWindow(b *testing.B, fx *contentionFixture, window time.Durati
 		stopFlag  atomic.Bool
 		readOps   atomic.Int64
 		writeOps  atomic.Int64
+		readyWG   sync.WaitGroup
 		readerWG  sync.WaitGroup
 		writerWG  sync.WaitGroup
 		samplesMu sync.Mutex
+		startGate = make(chan struct{})
 	)
 	samples = make([]int64, 0, contentionReaders*4096)
 
 	// Start 64 concurrent reader goroutines calling Guild, Member, Channel, and UserChannelPermissions.
+	readyWG.Add(contentionReaders + 1)
 	readerWG.Add(contentionReaders)
 	for r := 0; r < contentionReaders; r++ {
 		seed := uint64(r + 1)
@@ -249,6 +252,9 @@ func runContentionWindow(b *testing.B, fx *contentionFixture, window time.Durati
 			rng := rand.New(rand.NewPCG(seed, seed*31+7))
 			localSamples := make([]int64, 0, 4096)
 			var localOps int64
+
+			readyWG.Done()
+			<-startGate
 
 			for !stopFlag.Load() {
 				gIdx := rng.IntN(contentionGuildCount)
@@ -302,7 +308,7 @@ func runContentionWindow(b *testing.B, fx *contentionFixture, window time.Durati
 	}
 
 	// Start 1 writer goroutine replaying the recorded event stream.
-	startTime := time.Now()
+	var startTime time.Time
 	writerWG.Add(1)
 	go func() {
 		defer writerWG.Done()
@@ -311,7 +317,9 @@ func runContentionWindow(b *testing.B, fx *contentionFixture, window time.Durati
 		if paceEventsPerSec > 0 {
 			interval = time.Second / time.Duration(paceEventsPerSec)
 		}
-		nextTarget := startTime
+		readyWG.Done()
+		<-startGate
+		nextTarget := time.Now()
 		for !stopFlag.Load() {
 			if interval > 0 {
 				nextTarget = nextTarget.Add(interval)
@@ -332,6 +340,10 @@ func runContentionWindow(b *testing.B, fx *contentionFixture, window time.Durati
 		}
 		writeOps.Store(wOps)
 	}()
+
+	readyWG.Wait()
+	startTime = time.Now()
+	close(startGate)
 
 	time.Sleep(window)
 	stopFlag.Store(true)

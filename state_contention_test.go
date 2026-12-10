@@ -96,15 +96,19 @@ func TestStateContentionRaceAndSnapshotImmutability(t *testing.T) {
 		guild       *Guild
 		memberLen   int
 		firstMember *Member
+		slot8Member *Member
 		presenceLen int
 		firstPres   *Presence
+		slot8Pres   *Presence
 		firstNick   string
+		slot8Nick   string
 		firstStatus Status
+		slot8Status Status
 	}
 	var snapMu sync.Mutex
 	var snapshots []snapCheck
 	recordSnap := func(g *Guild) {
-		if g == nil || len(g.Members) == 0 || len(g.Presences) == 0 {
+		if g == nil || len(g.Members) <= 8 || len(g.Presences) <= 8 {
 			return
 		}
 		snapMu.Lock()
@@ -113,10 +117,14 @@ func TestStateContentionRaceAndSnapshotImmutability(t *testing.T) {
 				guild:       g,
 				memberLen:   len(g.Members),
 				firstMember: g.Members[0],
+				slot8Member: g.Members[8],
 				presenceLen: len(g.Presences),
 				firstPres:   g.Presences[0],
+				slot8Pres:   g.Presences[8],
 				firstNick:   g.Members[0].Nick,
+				slot8Nick:   g.Members[8].Nick,
 				firstStatus: g.Presences[0].Status,
+				slot8Status: g.Presences[8].Status,
 			})
 		}
 		snapMu.Unlock()
@@ -306,11 +314,17 @@ func TestStateContentionRaceAndSnapshotImmutability(t *testing.T) {
 		if sc.guild.Members[0] != sc.firstMember || sc.guild.Members[0].Nick != sc.firstNick {
 			t.Fatalf("snapshot %d Members[0] mutated", i)
 		}
+		if sc.guild.Members[8] != sc.slot8Member || sc.guild.Members[8].Nick != sc.slot8Nick {
+			t.Fatalf("snapshot %d Members[8] mutated", i)
+		}
 		if len(sc.guild.Presences) != sc.presenceLen {
 			t.Fatalf("snapshot %d Presences len mutated: got %d, want %d", i, len(sc.guild.Presences), sc.presenceLen)
 		}
 		if sc.guild.Presences[0] != sc.firstPres || sc.guild.Presences[0].Status != sc.firstStatus {
 			t.Fatalf("snapshot %d Presences[0] mutated", i)
+		}
+		if sc.guild.Presences[8] != sc.slot8Pres || sc.guild.Presences[8].Status != sc.slot8Status {
+			t.Fatalf("snapshot %d Presences[8] mutated", i)
 		}
 	}
 }
@@ -744,13 +758,22 @@ func TestStateThreadListSyncFinalizesMemberBeforePublish(t *testing.T) {
 	}
 
 	var stop atomic.Bool
+	var nilMember atomic.Int64
 	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		stop.Store(true)
+		wg.Wait()
+	})
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		for !stop.Load() {
-			if ch, err := state.Channel("t1"); err == nil && ch.Member != nil {
-				_ = ch.Member.Flags
+			if ch, err := state.Channel("t1"); err == nil {
+				if ch.Member == nil {
+					nilMember.Add(1)
+				} else {
+					_ = ch.Member.Flags
+				}
 			}
 		}
 	}()
@@ -766,6 +789,9 @@ func TestStateThreadListSyncFinalizesMemberBeforePublish(t *testing.T) {
 	}
 	stop.Store(true)
 	wg.Wait()
+	if got := nilMember.Load(); got != 0 {
+		t.Fatalf("Channel(t1) observed %d published threads with nil Member", got)
+	}
 
 	ch, err := state.Channel("t1")
 	if err != nil || ch.Member == nil || ch.Member.Flags != 199 {
@@ -790,6 +816,10 @@ func TestStateGuildAddRetainsChannelsWithoutTransientGap(t *testing.T) {
 	var stop atomic.Bool
 	var missed atomic.Int64
 	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		stop.Store(true)
+		wg.Wait()
+	})
 	for r := 0; r < 4; r++ {
 		wg.Add(1)
 		go func() {
@@ -887,6 +917,10 @@ func TestStateOnReadyRetainsSharedGuildWithoutEmptyGap(t *testing.T) {
 	var stop atomic.Bool
 	var missed atomic.Int64
 	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		stop.Store(true)
+		wg.Wait()
+	})
 	for r := 0; r < 4; r++ {
 		wg.Add(1)
 		go func() {
@@ -1053,7 +1087,7 @@ func TestStateExternalGuildSwapSlotRace(t *testing.T) {
 				_ = state.OnInterface(session, &GuildMemberUpdate{
 					Member: &Member{
 						GuildID: target,
-						Nick:    "n-" + strconv.Itoa(i),
+						Nick:    target + "-" + strconv.Itoa(i),
 						User:    &User{ID: "u1", Username: "u1"},
 					},
 				})
@@ -1067,10 +1101,11 @@ func TestStateExternalGuildSwapSlotRace(t *testing.T) {
 	if len(state.Guilds) != 2 {
 		t.Fatalf("len(State.Guilds) = %d, want 2", len(state.Guilds))
 	}
-	for _, g := range state.Guilds {
-		if g.Members[0].Nick != "n-49" {
-			t.Fatalf("guild %s Members[0].Nick = %q, want n-49", g.ID, g.Members[0].Nick)
-		}
+	if state.Guilds[0].ID != gidB || state.Guilds[0].Members[0].Nick != gidB+"-49" {
+		t.Fatalf("State.Guilds[0] = (%s, %q), want (%s, %q)", state.Guilds[0].ID, state.Guilds[0].Members[0].Nick, gidB, gidB+"-49")
+	}
+	if state.Guilds[1].ID != gidA || state.Guilds[1].Members[0].Nick != gidA+"-49" {
+		t.Fatalf("State.Guilds[1] = (%s, %q), want (%s, %q)", state.Guilds[1].ID, state.Guilds[1].Members[0].Nick, gidA, gidA+"-49")
 	}
 }
 
@@ -1104,7 +1139,18 @@ func TestStateObfuscatedPermissionsUnderRLockWithPendingWriter(t *testing.T) {
 		close(writerDone)
 	}()
 	<-writerStarted
-	time.Sleep(10 * time.Millisecond)
+	// Wait until the pending writer is observably queued on state.RWMutex.Lock()
+	// (causing TryRLock on the underlying RWMutex to return false).
+	deadline := time.Now().Add(2 * time.Second)
+	for state.RWMutex.TryRLock() {
+		state.RWMutex.RUnlock()
+		if time.Now().After(deadline) {
+			state.RUnlock()
+			<-writerDone
+			t.Fatal("timed out waiting for pending writer to block on State.RWMutex.Lock")
+		}
+		time.Sleep(time.Millisecond)
+	}
 
 	done := make(chan error, 1)
 	go func() {
@@ -1172,14 +1218,25 @@ func TestStatePermissionGenerationConsistency(t *testing.T) {
 
 	var stop atomic.Bool
 	var invalid atomic.Int64
+	var lookupErrs atomic.Int64
+	var observations atomic.Int64
 	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		stop.Store(true)
+		wg.Wait()
+	})
 	for r := 0; r < 4; r++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for !stop.Load() {
 				perms, err := state.UserChannelPermissions("u1", "c1")
-				if err == nil && perms&PermissionSendMessages != 0 {
+				if err != nil {
+					lookupErrs.Add(1)
+					continue
+				}
+				observations.Add(1)
+				if perms&PermissionSendMessages != 0 {
 					invalid.Add(1)
 				}
 			}
@@ -1196,7 +1253,57 @@ func TestStatePermissionGenerationConsistency(t *testing.T) {
 	stop.Store(true)
 	wg.Wait()
 
+	if got := lookupErrs.Load(); got != 0 {
+		t.Fatalf("UserChannelPermissions observed %d lookup errors during guild refresh", got)
+	}
+	if got := observations.Load(); got == 0 {
+		t.Fatalf("expected at least one successful UserChannelPermissions observation")
+	}
 	if got := invalid.Load(); got != 0 {
 		t.Fatalf("UserChannelPermissions observed mixed-generation SendMessages %d times", got)
+	}
+}
+
+func TestStateMemberReadViewCompactsAfterTailRemovals(t *testing.T) {
+	state := NewState()
+	session := &Session{StateEnabled: true, State: state}
+
+	const n = 1100
+	members := make([]*Member, n)
+	for i := 0; i < n; i++ {
+		uid := "tail-" + strconv.Itoa(i)
+		members[i] = &Member{GuildID: "g1", User: &User{ID: uid, Username: uid}}
+	}
+	if err := state.GuildAdd(&Guild{
+		ID:          "g1",
+		MemberCount: n,
+		Members:     members,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := state.Member("g1", "tail-0"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Remove from the tail so no element is swapped/moved during removal.
+	for i := n - 1; i >= 0; i-- {
+		uid := "tail-" + strconv.Itoa(i)
+		if err := state.OnInterface(session, &GuildMemberRemove{
+			Member: &Member{GuildID: "g1", User: &User{ID: uid, Username: uid}},
+		}); err != nil {
+			t.Fatalf("remove %d: %v", i, err)
+		}
+	}
+
+	gc, ok := state.lookupGuildLockFree("g1")
+	if !ok {
+		t.Fatal("guild g1 missing")
+	}
+	gc.mu.RLock()
+	deltaLen := len(gc.deltaMembers)
+	baseLen := len(gc.memberView.Load().base)
+	gc.mu.RUnlock()
+	if deltaLen != 0 || baseLen != 0 {
+		t.Fatalf("memberReadView not compacted after tail removals: deltaLen=%d, baseLen=%d", deltaLen, baseLen)
 	}
 }

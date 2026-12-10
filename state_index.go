@@ -685,10 +685,14 @@ func (s *State) TryRLock() bool {
 		if !s.RWMutex.TryLock() {
 			return false
 		}
+		flushed := true
 		if s.dirtyGuildCount.Load() != 0 {
-			s.flushDirtyGuildsUnderFullLock()
+			flushed = s.tryFlushDirtyGuildsUnderFullLock()
 		}
 		s.RWMutex.Unlock()
+		if !flushed {
+			return false
+		}
 	}
 	if !s.RWMutex.TryRLock() {
 		return false
@@ -820,7 +824,28 @@ func (s *State) TryLock() bool {
 			s.extLockedGuilds = append(s.extLockedGuilds, gc)
 		}
 	}
+	var acqChan uint64
+	for m := s.activeChanStripes; m != 0; m &= m - 1 {
+		i := bits.TrailingZeros64(m)
+		if !s.chanStripes[i].mu.TryLock() {
+			for a := acqChan; a != 0; {
+				j := 63 - bits.LeadingZeros64(a)
+				a &^= uint64(1) << j
+				s.chanStripes[j].mu.Unlock()
+			}
+			s.rollbackTryLock(acqGuild)
+			return false
+		}
+		acqChan |= uint64(1) << i
+	}
 	s.externalWriteEpoch.Add(1)
+	s.publishedChanStripes.Store(0)
+	for a := acqChan; a != 0; {
+		j := 63 - bits.LeadingZeros64(a)
+		a &^= uint64(1) << j
+		s.chanStripes[j].snap.Store(nil)
+		s.chanStripes[j].mu.Unlock()
+	}
 	for m := s.activeStripes; m != 0; m &= m - 1 {
 		st := &s.stripes[bits.TrailingZeros64(m)]
 		for i := range st.dirtyGuilds {
@@ -854,7 +879,6 @@ func (s *State) TryLock() bool {
 		}
 	}
 	s.dirtyGuildCount.Store(0)
-	s.fenceChanStripesLocked()
 	s.externalEpoch.Add(1)
 	return true
 }
@@ -899,6 +923,50 @@ func (s *State) flushDirtyGuildsUnderFullLock() {
 		st.mu.Unlock()
 	}
 	s.dirtyGuildCount.Store(0)
+}
+
+func (s *State) tryFlushDirtyGuildsUnderFullLock() bool {
+	for m := s.activeStripes; m != 0; m &= m - 1 {
+		st := &s.stripes[bits.TrailingZeros64(m)]
+		if !st.mu.TryLock() {
+			return false
+		}
+		if len(st.dirtyGuilds) > 0 {
+			remaining := st.dirtyGuilds[:0]
+			var flushed int64
+			allFlushed := true
+			for i, gc := range st.dirtyGuilds {
+				st.dirtyGuilds[i] = nil
+				if !gc.mu.TryLock() {
+					remaining = append(remaining, gc)
+					allFlushed = false
+					continue
+				}
+				gc.inDirtyList = false
+				flushed++
+				if !gc.removed {
+					old := gc.guild
+					if len(gc.pendingMembers) > 0 || len(gc.pendingPresences) > 0 {
+						gc.materializePendingIntoNewGuildLocked()
+					}
+					if !gc.guildSlotSynced {
+						s.replaceGuildAtSlot(gc, old, gc.guild)
+					}
+				}
+				gc.mu.Unlock()
+			}
+			st.dirtyGuilds = remaining
+			if flushed > 0 {
+				s.dirtyGuildCount.Add(-flushed)
+			}
+			if !allFlushed {
+				st.mu.Unlock()
+				return false
+			}
+		}
+		st.mu.Unlock()
+	}
+	return s.dirtyGuildCount.Load() == 0
 }
 
 func (s *State) rollbackTryLock(acqGuild uint64) {
@@ -1920,7 +1988,7 @@ func (gc *guildCache) removeMemberLocked(s *State, userID string) (*Member, erro
 	members = members[:last]
 	gc.membersBacking = members
 	gc.guild.Members = members[:last:last]
-	if gc.membersHasDuplicates {
+	if gc.membersHasDuplicates || (gc.membersReadOnly && ((len(members) == 0 && len(gc.members) > 0) || (len(gc.deltaMembers) >= 1024 && len(gc.deltaMembers) >= len(members)))) {
 		gc.rebuildMembers(members)
 	}
 	return entry.member, nil
