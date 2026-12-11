@@ -17,10 +17,12 @@ Not affiliated with or endorsed by the original DiscordGo authors.
 ## Up to date with Discord
 
 Every Discord API change from 2026 is checked against this library. Last
-checked: **December 7, 2026**.
+checked: **December 11, 2026**.
 
 | Date | Discord change | Status |
 |---|---|---|
+| Dec 10 | [Age-restricted labels for apps](https://docs.discord.com/developers/change-log#age-restricted-labels-for-apps) | Nothing to add. Set in the Developer Portal, no API fields |
+| Dec 4 | [AVIF image output on the CDN](https://docs.discord.com/developers/change-log#avif-image-output-on-the-cdn) | Nothing to add. URL helpers still return PNG and GIF. Swap the extension for `.avif` if you want AVIF |
 | Nov 30 | [Message actor field for bot join messages](https://docs.discord.com/developers/change-log#message-actor-field-for-bot-join-messages) | ✅ `Message.Actor` |
 | Nov 27 | Missing embed image, thumbnail and video fields found in the docs | ✅ `ContentType`, `Placeholder`, `Description`, `Flags` (`MessageEmbedMediaFlagsIsAnimated`), `MessageEmbedVideo.ProxyURL` |
 | Nov 23 | [Audio link previews](https://docs.discord.com/developers/change-log#audio-link-previews) | ✅ `EmbedTypeAudio`, `MessageEmbed.Audio` |
