@@ -30,6 +30,7 @@ const (
 	RadioGroupComponent            ComponentType = 21
 	CheckboxGroupComponent         ComponentType = 22
 	CheckboxComponent              ComponentType = 23
+	CollapsibleComponent           ComponentType = 24
 )
 
 // MessageComponent is a base interface for all message components.
@@ -107,6 +108,8 @@ func (umc *unmarshalableMessageComponent) UnmarshalJSON(src []byte) error {
 		umc.MessageComponent = &CheckboxGroup{}
 	case CheckboxComponent:
 		umc.MessageComponent = &Checkbox{}
+	case CollapsibleComponent:
+		umc.MessageComponent = &Collapsible{}
 	default:
 		umc.MessageComponent = unknownMessageComponent{
 			ComponentType: v.Type,
@@ -828,6 +831,51 @@ func (c Checkbox) MarshalJSON() ([]byte, error) {
 		checkbox: checkbox(c),
 		Type:     c.Type(),
 	})
+}
+
+// Collapsible groups expandable items in a Components V2 message.
+// Place it at the top level or inside a Container.
+type Collapsible struct {
+	ID    int               `json:"id,omitempty"`
+	Items []CollapsibleItem `json:"items"`
+}
+
+// CollapsibleItem holds the components shown when the user expands an item.
+type CollapsibleItem struct {
+	Label       string             `json:"label"`
+	Description string             `json:"description,omitempty"`
+	Expanded    bool               `json:"expanded,omitempty"`
+	Components  []MessageComponent `json:"components"`
+}
+
+// UnmarshalJSON decodes each child using its component type.
+func (item *CollapsibleItem) UnmarshalJSON(data []byte) error {
+	type fields CollapsibleItem
+	var v struct {
+		fields
+		RawComponents []unmarshalableMessageComponent `json:"components"`
+	}
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	*item = CollapsibleItem(v.fields)
+	item.Components = make([]MessageComponent, len(v.RawComponents))
+	for i, child := range v.RawComponents {
+		item.Components[i] = child.MessageComponent
+	}
+	return nil
+}
+
+// Type returns the component type.
+func (Collapsible) Type() ComponentType { return CollapsibleComponent }
+
+// MarshalJSON includes the component type in the JSON object.
+func (c Collapsible) MarshalJSON() ([]byte, error) {
+	type fields Collapsible
+	return Marshal(struct {
+		fields
+		Type ComponentType `json:"type"`
+	}{fields: fields(c), Type: c.Type()})
 }
 
 // UnfurledMediaItem represents an unfurled media item.
