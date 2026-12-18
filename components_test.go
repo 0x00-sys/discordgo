@@ -305,3 +305,36 @@ func TestThumbnailSizes(t *testing.T) {
 		}
 	}
 }
+
+func TestCollapsibleItems(t *testing.T) {
+	raw := []byte(`{"type":17,"spoiler":false,"components":[{"type":24,"id":2,"items":[
+ {"label":"News","description":"December","expanded":true,"components":[{"type":10,"content":"New features"},{"type":14,"divider":false}]},
+ {"label":"More","components":[{"type":999,"extra":"preserved"}]}
+ ]}]}`)
+	component, err := MessageComponentFromJSON(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, ok := component.(*Container).Components[0].(*Collapsible)
+	if !ok || c.ID != 2 || len(c.Items) != 2 {
+		t.Fatalf("unexpected collapsible: %#v", c)
+	}
+	first := c.Items[0]
+	if !first.Expanded || first.Label != "News" || first.Description != "December" || len(first.Components) != 2 {
+		t.Fatalf("first item = %#v", first)
+	}
+	if first.Components[0].(*TextDisplay).Content != "New features" || first.Components[1].Type() != SeparatorComponent || c.Items[1].Expanded {
+		t.Fatalf("items = %#v", c.Items)
+	}
+	got, err := json.Marshal(component)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertJSONEqual(t, got, raw)
+}
+
+func TestCollapsibleInvalidChild(t *testing.T) {
+	if _, err := MessageComponentFromJSON([]byte(`{"type":24,"items":[{"label":"News","components":[{"type":10,"content":42}]}]}`)); err == nil {
+		t.Fatal("expected invalid text display to fail decoding")
+	}
+}
