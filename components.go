@@ -451,6 +451,18 @@ func (t TextDisplay) MarshalJSON() ([]byte, error) {
 	})
 }
 
+// ThumbnailSize controls how a section thumbnail is displayed.
+type ThumbnailSize uint
+
+// Responsive sizes shrink when the message has less room.
+const (
+	ThumbnailSizeLargeResponsive  ThumbnailSize = 0
+	ThumbnailSizeLarge            ThumbnailSize = 1
+	ThumbnailSizeMediumResponsive ThumbnailSize = 2
+	ThumbnailSizeMedium           ThumbnailSize = 3
+	ThumbnailSizeSmall            ThumbnailSize = 4
+)
+
 // Thumbnail component can be used as an accessory for a section component.
 type Thumbnail struct {
 	// Unique identifier for the component; auto populated through increment if not provided.
@@ -458,6 +470,7 @@ type Thumbnail struct {
 	Media       UnfurledMediaItem `json:"media"`
 	Description *string           `json:"description,omitempty"`
 	Spoiler     bool              `json:"spoiler,omitempty"`
+	Size        ThumbnailSize     `json:"size,omitempty"`
 }
 
 // Type is a method to get the type of a component.
