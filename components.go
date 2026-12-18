@@ -31,6 +31,8 @@ const (
 	CheckboxGroupComponent         ComponentType = 22
 	CheckboxComponent              ComponentType = 23
 	CollapsibleComponent           ComponentType = 24
+	OverflowMenuComponent          ComponentType = 25
+	MenuActionItemComponent        ComponentType = 26
 )
 
 // MessageComponent is a base interface for all message components.
@@ -110,6 +112,10 @@ func (umc *unmarshalableMessageComponent) UnmarshalJSON(src []byte) error {
 		umc.MessageComponent = &Checkbox{}
 	case CollapsibleComponent:
 		umc.MessageComponent = &Collapsible{}
+	case OverflowMenuComponent:
+		umc.MessageComponent = &OverflowMenu{}
+	case MenuActionItemComponent:
+		umc.MessageComponent = &MenuActionItem{}
 	default:
 		umc.MessageComponent = unknownMessageComponent{
 			ComponentType: v.Type,
@@ -132,7 +138,7 @@ func MessageComponentFromJSON(b []byte) (MessageComponent, error) {
 
 // ActionsRow is a top-level container component for displaying a row of interactive components.
 type ActionsRow struct {
-	// Can contain Button, SelectMenu and TextInput.
+	// Can contain Button, OverflowMenu, SelectMenu and TextInput.
 	// NOTE: maximum of 5.
 	Components []MessageComponent `json:"components"`
 	// Unique identifier for the component; auto populated through increment if not provided.
@@ -382,7 +388,7 @@ type Section struct {
 	ID int `json:"id,omitempty"`
 	// Array of text display components; max of 3.
 	Components []MessageComponent `json:"components"`
-	// Can be Button or Thumbnail
+	// Can be Button, Thumbnail or OverflowMenu.
 	Accessory MessageComponent `json:"accessory"`
 }
 
@@ -872,6 +878,65 @@ func (Collapsible) Type() ComponentType { return CollapsibleComponent }
 // MarshalJSON includes the component type in the JSON object.
 func (c Collapsible) MarshalJSON() ([]byte, error) {
 	type fields Collapsible
+	return Marshal(struct {
+		fields
+		Type ComponentType `json:"type"`
+	}{fields: fields(c), Type: c.Type()})
+}
+
+// OverflowMenu opens a menu of up to eight actions in a Components V2 message.
+type OverflowMenu struct {
+	ID     int                 `json:"id,omitempty"`
+	Groups []OverflowMenuGroup `json:"groups"`
+}
+
+// OverflowMenuGroup groups menu actions under an optional heading.
+type OverflowMenuGroup struct {
+	Label      string           `json:"label,omitempty"`
+	Components []MenuActionItem `json:"components"`
+}
+
+// MenuActionItemStyle controls how a menu action is presented.
+type MenuActionItemStyle uint
+
+// Menu action item styles.
+const (
+	MenuActionItemStyleDefault MenuActionItemStyle = 1
+	MenuActionItemStyleDanger  MenuActionItemStyle = 2
+	MenuActionItemStyleLink    MenuActionItemStyle = 3
+)
+
+// MenuActionItem sends an interaction with CustomID when clicked.
+// Link items use URL instead and do not send an interaction.
+type MenuActionItem struct {
+	ID          int                 `json:"id,omitempty"`
+	CustomID    string              `json:"custom_id,omitempty"`
+	Label       string              `json:"label"`
+	Style       MenuActionItemStyle `json:"style,omitempty"`
+	Description string              `json:"description,omitempty"`
+	URL         string              `json:"url,omitempty"`
+	Emoji       *ComponentEmoji     `json:"emoji,omitempty"`
+	Disabled    bool                `json:"disabled,omitempty"`
+}
+
+// Type returns the component type.
+func (OverflowMenu) Type() ComponentType { return OverflowMenuComponent }
+
+// MarshalJSON includes the component type in the JSON object.
+func (c OverflowMenu) MarshalJSON() ([]byte, error) {
+	type fields OverflowMenu
+	return Marshal(struct {
+		fields
+		Type ComponentType `json:"type"`
+	}{fields: fields(c), Type: c.Type()})
+}
+
+// Type returns the component type.
+func (MenuActionItem) Type() ComponentType { return MenuActionItemComponent }
+
+// MarshalJSON includes the component type in the JSON object.
+func (c MenuActionItem) MarshalJSON() ([]byte, error) {
+	type fields MenuActionItem
 	return Marshal(struct {
 		fields
 		Type ComponentType `json:"type"`
