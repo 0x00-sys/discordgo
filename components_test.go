@@ -276,3 +276,32 @@ func assertComponentMarshalType(t *testing.T, component MessageComponent, want C
 		t.Fatalf("marshaled type = %d, want %d", got.Type, want)
 	}
 }
+
+func TestThumbnailSizes(t *testing.T) {
+	for i, size := range []ThumbnailSize{ThumbnailSizeLargeResponsive, ThumbnailSizeLarge, ThumbnailSizeMediumResponsive, ThumbnailSizeMedium, ThumbnailSizeSmall} {
+		if int(size) != i {
+			t.Fatalf("size = %d, want %d", size, i)
+		}
+		thumbnail := Thumbnail{Media: UnfurledMediaItem{URL: "attachment://photo.png"}, Size: size}
+		data, err := json.Marshal(thumbnail)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wire struct {
+			Size *int `json:"size"`
+		}
+		if err := json.Unmarshal(data, &wire); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 && wire.Size != nil || i != 0 && (wire.Size == nil || *wire.Size != i) {
+			t.Fatalf("unexpected size for %d in %s", i, data)
+		}
+		component, err := MessageComponentFromJSON(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := component.(*Thumbnail); !ok || got.Size != size {
+			t.Fatalf("component = %#v, want thumbnail size %d", component, size)
+		}
+	}
+}
