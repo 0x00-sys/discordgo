@@ -467,6 +467,7 @@ func (ApplicationCommandInteractionData) Type() InteractionType {
 
 // MessageComponentInteractionData contains the data of message component interaction.
 type MessageComponentInteractionData struct {
+	ID            int                              `json:"id,omitempty"`
 	CustomID      string                           `json:"custom_id"`
 	ComponentType ComponentType                    `json:"component_type"`
 	Resolved      ComponentInteractionDataResolved `json:"resolved"`

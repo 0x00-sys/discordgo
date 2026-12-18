@@ -338,3 +338,59 @@ func TestCollapsibleInvalidChild(t *testing.T) {
 		t.Fatal("expected invalid text display to fail decoding")
 	}
 }
+
+func TestOverflowMenu(t *testing.T) {
+	raw := []byte(`{"type":25,"id":2,"groups":[
+ {"label":"Manage","components":[
+ {"type":26,"id":3,"custom_id":"edit","label":"Edit","style":1},
+ {"type":26,"custom_id":"delete","label":"Delete","style":2,"description":"Permanent","emoji":{"name":"trash","id":"123","animated":true},"disabled":true}]},
+ {"components":[{"type":26,"label":"Help","style":3,"url":"https://example.com"}]}
+ ]}`)
+	for _, payload := range []string{
+		`{"type":1,"components":[` + string(raw) + `]}`,
+		`{"type":9,"components":[{"type":10,"content":"Ticket"}],"accessory":` + string(raw) + `}`,
+	} {
+		component, err := MessageComponentFromJSON([]byte(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var child MessageComponent
+		switch c := component.(type) {
+		case *ActionsRow:
+			child = c.Components[0]
+		case *Section:
+			child = c.Accessory
+		}
+		menu, ok := child.(*OverflowMenu)
+		if !ok || menu.ID != 2 || len(menu.Groups) != 2 {
+			t.Fatalf("menu = %#v", child)
+		}
+		actions := menu.Groups[0].Components
+		if actions[0].Style != MenuActionItemStyleDefault || actions[1].Style != MenuActionItemStyleDanger || menu.Groups[1].Components[0].Style != MenuActionItemStyleLink {
+			t.Fatalf("groups = %#v", menu.Groups)
+		}
+		got, err := json.Marshal(component)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertJSONEqual(t, got, []byte(payload))
+	}
+}
+
+func TestMenuActionInteraction(t *testing.T) {
+	var interaction Interaction
+	if err := json.Unmarshal([]byte(`{"type":3,"data":{"component_type":26,"id":3,"custom_id":"edit"}}`), &interaction); err != nil {
+		t.Fatal(err)
+	}
+	data := interaction.MessageComponentData()
+	if data.ComponentType != MenuActionItemComponent || data.ID != 3 || data.CustomID != "edit" {
+		t.Fatalf("data = %#v", data)
+	}
+	item, err := MessageComponentFromJSON([]byte(`{"type":26,"id":3,"custom_id":"edit","label":"Edit"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if action, ok := item.(*MenuActionItem); !ok || action.CustomID != data.CustomID || action.ID != data.ID {
+		t.Fatalf("item = %#v", item)
+	}
+}
