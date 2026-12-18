@@ -17,10 +17,11 @@ Not affiliated with or endorsed by the original DiscordGo authors.
 ## Up to date with Discord
 
 Every Discord API change from 2026 is checked against this library. Last
-checked: **December 11, 2026**.
+checked: **December 18, 2026**.
 
 | Date | Discord change | Status |
 |---|---|---|
+| Dec 17 | [Overflow menus, collapsibles, color pickers and thumbnail sizes](https://docs.discord.com/developers/change-log#overflow-menus-collapsibles-color-pickers-and-thumbnail-sizes) | ✅ `OverflowMenu`, `MenuActionItem`, `Collapsible`, `ColorPicker`, `Thumbnail.Size` |
 | Dec 10 | [Age-restricted labels for apps](https://docs.discord.com/developers/change-log#age-restricted-labels-for-apps) | Nothing to add. Set in the Developer Portal, no API fields |
 | Dec 4 | [AVIF image output on the CDN](https://docs.discord.com/developers/change-log#avif-image-output-on-the-cdn) | Nothing to add. URL helpers still return PNG and GIF. Swap the extension for `.avif` if you want AVIF |
 | Nov 30 | [Message actor field for bot join messages](https://docs.discord.com/developers/change-log#message-actor-field-for-bot-join-messages) | ✅ `Message.Actor` |
