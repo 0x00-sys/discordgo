@@ -33,6 +33,7 @@ const (
 	CollapsibleComponent           ComponentType = 24
 	OverflowMenuComponent          ComponentType = 25
 	MenuActionItemComponent        ComponentType = 26
+	ColorPickerComponent           ComponentType = 28
 )
 
 // MessageComponent is a base interface for all message components.
@@ -116,6 +117,8 @@ func (umc *unmarshalableMessageComponent) UnmarshalJSON(src []byte) error {
 		umc.MessageComponent = &OverflowMenu{}
 	case MenuActionItemComponent:
 		umc.MessageComponent = &MenuActionItem{}
+	case ColorPickerComponent:
+		umc.MessageComponent = &ColorPicker{}
 	default:
 		umc.MessageComponent = unknownMessageComponent{
 			ComponentType: v.Type,
@@ -937,6 +940,30 @@ func (MenuActionItem) Type() ComponentType { return MenuActionItemComponent }
 // MarshalJSON includes the component type in the JSON object.
 func (c MenuActionItem) MarshalJSON() ([]byte, error) {
 	type fields MenuActionItem
+	return Marshal(struct {
+		fields
+		Type ComponentType `json:"type"`
+	}{fields: fields(c), Type: c.Type()})
+}
+
+// ColorPicker lets a user choose an RGB color inside a modal Label.
+type ColorPicker struct {
+	ID       int    `json:"id,omitempty"`
+	CustomID string `json:"custom_id"`
+	// Required defaults to true. Default is the preselected RGB color.
+	Required *bool `json:"required,omitempty"`
+	Default  *int  `json:"default,omitempty"`
+
+	// Value is the submitted RGB color, or nil if no color was chosen.
+	Value *int `json:"value,omitempty"`
+}
+
+// Type returns the component type.
+func (ColorPicker) Type() ComponentType { return ColorPickerComponent }
+
+// MarshalJSON includes the component type in the JSON object.
+func (c ColorPicker) MarshalJSON() ([]byte, error) {
+	type fields ColorPicker
 	return Marshal(struct {
 		fields
 		Type ComponentType `json:"type"`
