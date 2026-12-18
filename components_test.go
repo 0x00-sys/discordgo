@@ -394,3 +394,53 @@ func TestMenuActionInteraction(t *testing.T) {
 		t.Fatalf("item = %#v", item)
 	}
 }
+
+func TestColorPickerModal(t *testing.T) {
+	required, black := false, 0
+	data, err := json.Marshal(Label{Label: "Accent", Component: ColorPicker{CustomID: "accent", Required: &required, Default: &black}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertJSONEqual(t, data, []byte(`{"type":18,"label":"Accent","component":{"type":28,"custom_id":"accent","required":false,"default":0}}`))
+	data, err = json.Marshal(ColorPicker{CustomID: "accent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertJSONEqual(t, data, []byte(`{"type":28,"custom_id":"accent"}`))
+}
+
+func TestColorPickerSubmit(t *testing.T) {
+	var interaction Interaction
+	err := json.Unmarshal([]byte(`{"type":5,"data":{"custom_id":"theme","components":[
+ {"type":18,"component":{"type":28,"id":2,"custom_id":"accent","value":0}},
+ {"type":18,"component":{"type":28,"id":4,"custom_id":"background","value":null}},
+ {"type":18,"component":{"type":28,"id":6,"custom_id":"text","value":16777215}}
+ ]}}`), &interaction)
+	if err != nil {
+		t.Fatal(err)
+	}
+	labels := interaction.ModalSubmitData().Components
+	black, white := 0, 0xffffff
+	want := []struct {
+		id       int
+		customID string
+		value    *int
+	}{{2, "accent", &black}, {4, "background", nil}, {6, "text", &white}}
+	if len(labels) != len(want) {
+		t.Fatalf("got %d labels, want %d", len(labels), len(want))
+	}
+	for i, label := range labels {
+		expected := want[i]
+		picker, ok := label.(*Label).Component.(*ColorPicker)
+		if !ok || picker.ID != expected.id || picker.CustomID != expected.customID {
+			t.Fatalf("picker %d = %#v", i, picker)
+		}
+		if expected.value == nil {
+			if picker.Value != nil {
+				t.Fatalf("unselected color = %v, want nil", *picker.Value)
+			}
+		} else if picker.Value == nil || *picker.Value != *expected.value {
+			t.Fatalf("unexpected color for picker %d: %#v", i, picker)
+		}
+	}
+}
