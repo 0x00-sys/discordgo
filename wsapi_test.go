@@ -2215,6 +2215,49 @@ func TestOnEventReleasesMessageBeforeReconnect(t *testing.T) {
 	}
 }
 
+func TestGatewayReadBufferConcurrentCompressedSessions(t *testing.T) {
+	var wg sync.WaitGroup
+	for i := range 32 {
+		s, err := New("Bot token")
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn, peer := newGatewayTestConnection(t)
+		payload := compressedGatewayPayload(t, []byte(fmt.Sprintf(`{"op":11,"s":%d,"d":null}`, i)))
+		wg.Go(func() {
+			var b gatewayReadBuffer
+			defer b.release()
+			for range 20 {
+				for _, frame := range [][]byte{payload[:1], payload[:len(payload)-1], payload} {
+					if err := peer.WriteMessage(websocket.BinaryMessage, frame); err != nil {
+						t.Error(err)
+						return
+					}
+					mt, data, err := b.readMessage(conn)
+					if len(frame) != len(payload) {
+						var corrupt *gatewayCorruptFrameError
+						if !errors.As(err, &corrupt) {
+							t.Errorf("truncated frame: got %v, want corrupt frame", err)
+							return
+						}
+						continue
+					}
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					event, err := s.onEvent(mt, data)
+					if err != nil || event == nil || event.Sequence != int64(i) {
+						t.Errorf("session %d got event %+v, err %v", i, event, err)
+						return
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
 func TestGatewayReadBufferReleasesOnReadError(t *testing.T) {
 	upgrader := websocket.Upgrader{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

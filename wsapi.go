@@ -866,8 +866,7 @@ var gatewayReadBufferPool = sync.Pool{New: func() interface{} { return new(bytes
 // gatewayReadBuffer holds the pooled buffer for the message listen is
 // handling. Idle connections hold no buffer.
 type gatewayReadBuffer struct {
-	buf         *bytes.Buffer
-	frameReader wsFrameReader
+	buf *bytes.Buffer
 }
 
 // readMessage reads the next message into a pooled buffer using default size
@@ -888,14 +887,13 @@ func (b *gatewayReadBuffer) readMessageWithLimits(wsConn *websocket.Conn, msgLim
 
 	buf := gatewayReadBufferPool.Get().(*bytes.Buffer)
 	if messageType == websocket.BinaryMessage {
-		b.frameReader.reset(r, msgLimit, "gateway")
-		z, zerr := acquireGatewayZlibReader(&b.frameReader)
+		fr := acquireWSFrameReader(r, msgLimit)
+		defer fr.release()
+		z, zerr := acquireGatewayZlibReader(&fr.buffered)
 		if zerr != nil {
-			transportErr := b.frameReader.transport
-			b.frameReader.r = nil
 			releasePooledBytesBuffer(&gatewayReadBufferPool, buf, maxPooledGatewayReadBuffer)
-			if transportErr != nil {
-				return messageType, nil, transportErr
+			if fr.transport != nil {
+				return messageType, nil, fr.transport
 			}
 			return messageType, nil, &gatewayCorruptFrameError{err: zerr}
 		}
@@ -905,20 +903,16 @@ func (b *gatewayReadBuffer) readMessageWithLimits(wsConn *websocket.Conn, msgLim
 			readErr = closeErr
 		}
 		if readErr != nil {
-			transportErr := b.frameReader.transport
-			b.frameReader.r = nil
 			releasePooledBytesBuffer(&gatewayReadBufferPool, buf, maxPooledGatewayReadBuffer)
-			if transportErr != nil {
-				return messageType, nil, transportErr
+			if fr.transport != nil {
+				return messageType, nil, fr.transport
 			}
 			if errors.Is(readErr, ErrPayloadTooLarge) {
 				return messageType, nil, readErr
 			}
 			return messageType, nil, &gatewayCorruptFrameError{err: readErr}
 		}
-		drainErr := drainWSFrameReader(&b.frameReader)
-		b.frameReader.r = nil
-		if drainErr != nil {
+		if drainErr := drainWSFrameReader(fr); drainErr != nil {
 			releasePooledBytesBuffer(&gatewayReadBufferPool, buf, maxPooledGatewayReadBuffer)
 			return messageType, nil, drainErr
 		}
