@@ -337,7 +337,7 @@ func (s *Session) open(retryCancel <-chan struct{}) error {
 		}
 		if s.gateway == "" {
 			s.Unlock()
-			gateway, err = s.Gateway(WithContext(ctx))
+			gateway, err = s.lookupGateway(ctx)
 			s.Lock()
 			if s.gatewayOpen != gatewayOpen || reconnectCanceled(reconnectCancel) {
 				if err == nil {
@@ -376,6 +376,7 @@ func (s *Session) open(retryCancel <-chan struct{}) error {
 	}
 
 	// Add the version and encoding to the URL
+	gatewayURL := gateway
 	gateway += "?v=" + APIVersion + "&encoding=json"
 
 	// Connect to the Gateway
@@ -397,6 +398,7 @@ func (s *Session) open(retryCancel <-chan struct{}) error {
 	}
 	if err != nil {
 		s.log(LogError, "error connecting to gateway %s, %s", s.gateway, err)
+		sharedGatewayURL.drop(gatewayURL)
 		s.gateway = "" // clear cached gateway
 		return err
 	}
