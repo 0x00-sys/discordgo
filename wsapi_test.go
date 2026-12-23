@@ -3124,6 +3124,33 @@ func TestHeartbeatTimerRepeatsUntilClosed(t *testing.T) {
 	}
 }
 
+// A heartbeat that runs late, after a pause of the process, must not be followed
+// by the next one before Discord can acknowledge it.
+func TestLateHeartbeatGetsFullAckInterval(t *testing.T) {
+	oldJitter := gatewayHeartbeatInitialJitter.Swap(func(time.Duration) time.Duration { return 0 })
+	defer gatewayHeartbeatInitialJitter.Store(oldJitter)
+
+	const interval = 60 * time.Millisecond
+	conn, peer := newGatewayTestConnection(t)
+	session := &Session{sequence: new(int64), wsConn: conn, listening: make(chan interface{})}
+	beat, closed := make(chan time.Time, 1), make(chan time.Time, 1)
+	go func() {
+		if _, _, err := peer.ReadMessage(); err == nil {
+			beat <- time.Now()
+		}
+		_, _, _ = peer.ReadMessage() // never acknowledged
+		closed <- time.Now()
+	}()
+
+	session.Lock()
+	session.startHeartbeatLocked(conn, session.listening, interval)
+	time.Sleep(3 * interval) // the timer fires, but cannot run on
+	session.Unlock()
+	if waited := (<-closed).Sub(<-beat); waited < interval/2 {
+		t.Fatalf("connection closed %v after a late heartbeat, want about %v", waited, interval)
+	}
+}
+
 func TestHeartbeatReconnectsAfterOneMissedAck(t *testing.T) {
 	oldJitter := gatewayHeartbeatInitialJitter.Swap(func(time.Duration) time.Duration { return 0 })
 	defer gatewayHeartbeatInitialJitter.Store(oldJitter)

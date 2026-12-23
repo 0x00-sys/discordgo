@@ -1046,6 +1046,11 @@ func (s *Session) startHeartbeatLocked(wsConn *websocket.Conn, listening <-chan 
 			return
 		}
 		next = next.Add(interval)
+		if now := time.Now(); !next.After(now) {
+			// The process was paused. Skip the missed beats, and give Discord
+			// a full interval to acknowledge this one.
+			next = now.Add(interval)
+		}
 		s.Lock()
 		// Close clears the connection and stops the timer under this lock.
 		if s.wsConn == wsConn {
