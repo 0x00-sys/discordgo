@@ -1,6 +1,7 @@
 package discordgo
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
@@ -413,6 +414,8 @@ func readPooledOrLimited(r io.Reader, buf *bytes.Buffer, poolCap int64, limit in
 // remembers any underlying transport or wire-limit error so callers streaming
 // through zlib can distinguish transport failures from corrupt deflate data.
 type wsFrameReader struct {
+	buffered  bufio.Reader
+	scratch   [512]byte
 	r         io.Reader
 	rem       int64
 	limit     int64
@@ -420,12 +423,20 @@ type wsFrameReader struct {
 	transport error
 }
 
-func (e *wsFrameReader) reset(r io.Reader, limit int64, scope string) {
-	e.r = r
-	e.rem = limit
-	e.limit = limit
-	e.scope = scope
-	e.transport = nil
+var wsFrameReaderPool = sync.Pool{New: func() any { return new(wsFrameReader) }}
+
+func acquireWSFrameReader(r io.Reader, limit int64) *wsFrameReader {
+	fr := wsFrameReaderPool.Get().(*wsFrameReader)
+	fr.r, fr.rem, fr.limit, fr.scope = r, limit, limit, "gateway"
+	// Supply ReadByte so zlib doesn't allocate its own buffered reader on Reset.
+	fr.buffered.Reset(fr)
+	return fr
+}
+
+func (fr *wsFrameReader) release() {
+	fr.buffered.Reset(nil)
+	fr.r, fr.transport = nil, nil
+	wsFrameReaderPool.Put(fr)
 }
 
 func (e *wsFrameReader) Read(p []byte) (int, error) {
@@ -465,9 +476,8 @@ func (e *wsFrameReader) Read(p []byte) (int, error) {
 // message through fr (without buffering) so trailing continuation frames are
 // still checked against the wire read limit before decompressed data is used.
 func drainWSFrameReader(fr *wsFrameReader) error {
-	var scratch [512]byte
 	for {
-		_, err := fr.Read(scratch[:])
+		_, err := fr.Read(fr.scratch[:])
 		if err == io.EOF {
 			return nil
 		}
@@ -503,9 +513,9 @@ func readGatewayMessageLimited(wsConn *websocket.Conn, msgLimit, inflateLimit in
 		return messageType, nil, wrapReadLimitError(err, msgLimit, "gateway")
 	}
 	if messageType == websocket.BinaryMessage {
-		var fr wsFrameReader
-		fr.reset(r, msgLimit, "gateway")
-		z, err := acquireGatewayZlibReader(&fr)
+		fr := acquireWSFrameReader(r, msgLimit)
+		defer fr.release()
+		z, err := acquireGatewayZlibReader(&fr.buffered)
 		if err != nil {
 			if fr.transport != nil {
 				return messageType, nil, fr.transport
@@ -522,7 +532,7 @@ func readGatewayMessageLimited(wsConn *websocket.Conn, msgLimit, inflateLimit in
 			}
 			return messageType, nil, err
 		}
-		if drainErr := drainWSFrameReader(&fr); drainErr != nil {
+		if drainErr := drainWSFrameReader(fr); drainErr != nil {
 			return messageType, nil, drainErr
 		}
 		return websocket.TextMessage, data, nil

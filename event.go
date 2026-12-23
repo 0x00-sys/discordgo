@@ -281,6 +281,43 @@ func setGuildIds(g *Guild) {
 	}
 }
 
+// Reuse strings already owned by this GUILD_CREATE before state and handlers
+// see it. A thread's parent can be a regular channel rather than a category.
+func reuseGuildChannelIDs(g *Guild) {
+	if g == nil || len(g.Channels) == 0 {
+		return
+	}
+	roles := make(map[string]string, len(g.Roles))
+	for _, r := range g.Roles {
+		if r != nil {
+			roles[r.ID] = r.ID
+		}
+	}
+	parents := make(map[string]string, len(g.Channels))
+	for _, c := range g.Channels {
+		if c != nil {
+			parents[c.ID] = c.ID
+		}
+	}
+	for _, channels := range [][]*Channel{g.Channels, g.Threads} {
+		for _, c := range channels {
+			if c == nil {
+				continue
+			}
+			if id, ok := parents[c.ParentID]; ok {
+				c.ParentID = id
+			}
+			for _, ow := range c.PermissionOverwrites {
+				if ow != nil && ow.Type == PermissionOverwriteTypeRole {
+					if id, ok := roles[ow.ID]; ok {
+						ow.ID = id
+					}
+				}
+			}
+		}
+	}
+}
+
 func setVoiceStateGuildID(state *VoiceState, guildID string) {
 	if state == nil {
 		return
@@ -326,6 +363,7 @@ func (s *Session) onInterfaceData(i interface{}) error {
 	case *GuildCreate:
 		if t != nil {
 			setGuildIds(t.Guild)
+			reuseGuildChannelIDs(t.Guild)
 		}
 	case *GuildUpdate:
 		if t != nil {
