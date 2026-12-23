@@ -278,6 +278,7 @@ func (m *Message) UnmarshalJSON(data []byte) error {
 	type message Message
 	var v struct {
 		message
+		RawMember     *memberJSON                     `json:"member"`
 		RawComponents []unmarshalableMessageComponent `json:"components"`
 		RawNonce      stringNumber                    `json:"nonce"`
 	}
@@ -286,6 +287,7 @@ func (m *Message) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*m = Message(v.message)
+	m.Member = v.RawMember.toMember()
 	m.Components = make([]MessageComponent, len(v.RawComponents))
 	for i, v := range v.RawComponents {
 		m.Components[i] = v.MessageComponent

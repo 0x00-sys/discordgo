@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -193,6 +194,269 @@ func TestStateIgnoredEventTypesAreIgnoredByState(t *testing.T) {
 		if after, _ := json.Marshal(session.State); !bytes.Equal(after, before) {
 			t.Errorf("State.OnInterface changed state for %s", typ)
 		}
+	}
+}
+
+// dispatchDecodePayloads has one event that would change the State below for
+// every type State.dispatchDecode names.
+var dispatchDecodePayloads = map[string]string{
+	messageCreateEventType:              `{"id":"99","channel_id":"2","content":"new","author":{"id":"5"}}`,
+	messageUpdateEventType:              `{"id":"50","channel_id":"2","content":"edited"}`,
+	messageDeleteEventType:              `{"id":"50","channel_id":"2"}`,
+	messageDeleteBulkEventType:          `{"ids":["50"],"channel_id":"2"}`,
+	messagePollVoteAddEventType:         `{"user_id":"5","channel_id":"2","message_id":"50","answer_id":1}`,
+	messagePollVoteRemoveEventType:      `{"user_id":"5","channel_id":"2","message_id":"50","answer_id":1}`,
+	messageReactionAddEventType:         `{"user_id":"5","channel_id":"2","message_id":"50","emoji":{"name":"x"}}`,
+	messageReactionRemoveEventType:      `{"user_id":"5","channel_id":"2","message_id":"50","emoji":{"name":"r"}}`,
+	messageReactionRemoveAllEventType:   `{"channel_id":"2","message_id":"50"}`,
+	messageReactionRemoveEmojiEventType: `{"channel_id":"2","message_id":"50","emoji":{"name":"r"}}`,
+	presenceUpdateEventType:             `{"guild_id":"1","user":{"id":"5","username":"renamed"},"status":"dnd"}`,
+	guildMembersChunkEventType:          `{"guild_id":"1","members":[{"user":{"id":"6"}}],"presences":[{"user":{"id":"6"},"status":"idle"}]}`,
+	guildMemberUpdateEventType:          `{"guild_id":"1","user":{"id":"5"},"nick":"changed"}`,
+	guildRoleCreateEventType:            `{"guild_id":"1","role":{"id":"11"}}`,
+	guildRoleUpdateEventType:            `{"guild_id":"1","role":{"id":"10","name":"changed"}}`,
+	guildRoleDeleteEventType:            `{"guild_id":"1","role_id":"10"}`,
+	guildEmojisUpdateEventType:          `{"guild_id":"1","emojis":[]}`,
+	guildStickersUpdateEventType:        `{"guild_id":"1","stickers":[]}`,
+	channelCreateEventType:              `{"guild_id":"1","id":"4"}`,
+	channelUpdateEventType:              `{"guild_id":"1","id":"2","name":"changed"}`,
+	channelDeleteEventType:              `{"guild_id":"1","id":"2"}`,
+	channelPinsUpdateEventType:          `{"guild_id":"1","channel_id":"2","last_pin_timestamp":"2026-01-01T00:00:00Z"}`,
+	threadUpdateEventType:               `{"guild_id":"1","id":"3","parent_id":"2","type":11,"name":"changed"}`,
+	threadDeleteEventType:               `{"guild_id":"1","id":"3","parent_id":"2","type":11}`,
+	threadListSyncEventType:             `{"guild_id":"1","threads":[]}`,
+	threadMemberUpdateEventType:         `{"guild_id":"1","id":"3","user_id":"5","flags":1}`,
+	threadMembersUpdateEventType:        `{"guild_id":"1","id":"3","member_count":9,"added_members":[{"id":"3","user_id":"7"}]}`,
+}
+
+// TestStateDispatchDecodeMatchesOnInterface applies an event of every type
+// with every combination of settings, through the dispatcher and through a
+// State that always gets the full event. Both must end up the same.
+func TestStateDispatchDecodeMatchesOnInterface(t *testing.T) {
+	t.Parallel()
+	newSession := func(settings int) *Session {
+		s, err := New("Bot token")
+		if err != nil {
+			t.Fatal(err)
+		}
+		state := s.State
+		message := &Message{ID: "50", ChannelID: "2", GuildID: "1", Reactions: []*MessageReactions{{Count: 1, Emoji: &Emoji{Name: "r"}}},
+			Poll: &Poll{Results: &PollResults{AnswerCounts: []*PollAnswerCount{{ID: 1, Count: 1}}}}}
+		if err = state.GuildAdd(&Guild{
+			ID:        "1",
+			Channels:  []*Channel{{ID: "2", GuildID: "1", Messages: []*Message{message}}},
+			Threads:   []*Channel{{ID: "3", GuildID: "1", ParentID: "2", Type: ChannelTypeGuildPublicThread}},
+			Roles:     []*Role{{ID: "10"}},
+			Emojis:    []*Emoji{{ID: "20"}},
+			Stickers:  []*Sticker{{ID: "30"}},
+			Members:   []*Member{{GuildID: "1", User: &User{ID: "5", Username: "old"}}},
+			Presences: []*Presence{{User: &User{ID: "5"}, Status: StatusOnline}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if settings&1 != 0 {
+			state.MaxMessageCount = 10
+		}
+		for i, track := range []*bool{&state.TrackChannels, &state.TrackThreads, &state.TrackThreadMembers, &state.TrackMembers,
+			&state.TrackPresences, &state.TrackRoles, &state.TrackEmojis, &state.TrackStickers, &state.TrackMessageReactions} {
+			*track = settings&(2<<i) != 0
+		}
+		return s
+	}
+	snapshot := func(s *Session) string {
+		values := []interface{}{s.State.Guilds}
+		for _, channel := range s.State.Guilds[0].Channels {
+			values = append(values, channel.Messages) // Not part of a channel's JSON.
+		}
+		data, err := json.Marshal(values)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+
+	changed, skipped := map[string]bool{}, map[string]bool{}
+	for settings := range 1 << 10 {
+		before := snapshot(newSession(settings))
+		for typ, payload := range dispatchDecodePayloads {
+			got, want := newSession(settings), newSession(settings)
+			e, err := got.onEvent(websocket.TextMessage, []byte(`{"op":0,"s":1,"t":"`+typ+`","d":`+payload+`}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if e.Struct == nil {
+				skipped[typ] = true
+			}
+			full := registeredInterfaceProviders[typ].New()
+			if err = json.Unmarshal([]byte(payload), full); err != nil {
+				t.Fatal(err)
+			}
+			_ = want.onInterfaceData(full)
+			after := snapshot(want)
+			if snapshot(got) != after {
+				t.Fatalf("%s with settings %b:\ngot  %s\nwant %s", typ, settings, snapshot(got), after)
+			}
+			changed[typ] = changed[typ] || after != before
+		}
+	}
+	for typ := range registeredInterfaceProviders {
+		if _, listed := dispatchDecodePayloads[typ]; listed {
+			if !changed[typ] {
+				t.Errorf("the %s payload never changes State, so this test proves nothing for it", typ)
+			}
+			if !skipped[typ] && typ != messageCreateEventType {
+				t.Errorf("%s was never skipped", typ)
+			}
+		} else if typ != readyEventType && (&State{}).dispatchDecode(typ) != decodeAll && !stateIgnoredEventTypes[typ] {
+			t.Errorf("%s can be skipped but has no payload here", typ)
+		}
+	}
+}
+
+// The gateway read buffer is reused as soon as release runs or the dispatch
+// returns. Overwriting it then must not change anything a handler or State has.
+func TestDispatchKeepsNothingFromReusedBuffer(t *testing.T) {
+	t.Parallel()
+	for _, sync := range []bool{true, false} {
+		for typ, payload := range map[string]string{
+			messageCreateEventType:  dispatchDecodePayloads[messageCreateEventType],
+			messageUpdateEventType:  dispatchDecodePayloads[messageUpdateEventType],
+			presenceUpdateEventType: unconsumedDispatchPayloads[0].payload,
+			"SOMETHING_NEW":         `{"id":"1"}`,
+		} {
+			t.Run(fmt.Sprintf("%s/sync=%t", typ, sync), func(t *testing.T) {
+				s, err := New("Bot token")
+				if err != nil {
+					t.Fatal(err)
+				}
+				s.SyncEvents = sync
+				s.State.MaxMessageCount = 5
+				if err = s.State.GuildAdd(&Guild{ID: "1", Channels: []*Channel{{ID: "2", GuildID: "1"}}}); err != nil {
+					t.Fatal(err)
+				}
+				message := []byte(`{"op":0,"s":1,"t":"` + typ + `","d":` + payload + `}`)
+				released := false
+				scribble := func() {
+					released = true
+					for i := range message {
+						message[i] = '#'
+					}
+				}
+				proceed := make(chan struct{})
+				events := make(chan *Event, 1)
+				s.AddHandler(func(_ *Session, e *Event) {
+					if sync && !released {
+						t.Error("a blocking handler ran while the buffer was held")
+					}
+					if !sync {
+						<-proceed
+					}
+					events <- e
+				})
+				returned, err := s.onEventForConnectionReleasing(nil, websocket.TextMessage, message, scribble)
+				if err != nil {
+					t.Fatal(err)
+				}
+				scribble()
+				close(proceed)
+				e := <-events
+				if e != returned || e.Type != typ || string(e.RawData) != payload {
+					t.Fatalf("handler got %s %s, want %s %s", e.Type, e.RawData, typ, payload)
+				}
+				if provider, ok := registeredInterfaceProviders[typ]; ok {
+					want := provider.New()
+					if err = json.Unmarshal([]byte(payload), want); err != nil {
+						t.Fatal(err)
+					}
+					if update, ok := want.(*MessageUpdate); ok {
+						update.GuildID = "1"
+					}
+					if create, ok := want.(*MessageCreate); ok {
+						create.GuildID = "1"
+					}
+					if !reflect.DeepEqual(e.Struct, want) {
+						t.Fatalf("handler got %+v, want %+v", e.Struct, want)
+					}
+				}
+				if channel, err := s.State.Channel("2"); err != nil || strings.Contains(channel.LastMessageID, "#") {
+					t.Fatalf("cached channel = %+v, %v", channel, err)
+				}
+			})
+		}
+	}
+
+	// Without a handler the returned event must not point into the buffer.
+	s, _ := New("Bot token")
+	e, err := s.onEventForConnectionReleasing(nil, websocket.TextMessage, []byte(`{"op":0,"s":1,"t":"TYPING_START","d":{}}`), func() {})
+	if err != nil || e.RawData != nil {
+		t.Fatalf("RawData = %s, %v after the buffer was reused", e.RawData, err)
+	}
+}
+
+// A handler that runs in the gateway goroutine can register another one for
+// the rest of the same event. That handler still gets the raw data.
+func TestHandlerRegisteredDuringDispatchGetsRawData(t *testing.T) {
+	s, err := New("Bot token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SyncEvents = true
+	var raw string
+	s.AddHandlerOnce(func(s *Session, _ *MessageCreate) {
+		s.AddHandler(func(_ *Session, e *Event) { raw = string(e.RawData) })
+	})
+	message := []byte(`{"op":0,"s":1,"t":"MESSAGE_CREATE","d":{"id":"1","channel_id":"2"}}`)
+	if _, err = s.onEventForConnectionReleasing(nil, websocket.TextMessage, message, func() { clear(message) }); err != nil {
+		t.Fatal(err)
+	}
+	if raw != `{"id":"1","channel_id":"2"}` {
+		t.Fatalf("RawData = %q", raw)
+	}
+}
+
+// State reads only the IDs of a message nobody handles. A handler registered
+// after that decision must not get the partial message.
+func TestHandlerAddedAfterPartialDecodeMissesMessage(t *testing.T) {
+	s, err := New("Bot token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SyncEvents = true
+	if err = s.State.GuildAdd(&Guild{ID: "1", Channels: []*Channel{{ID: "2", GuildID: "1"}}}); err != nil {
+		t.Fatal(err)
+	}
+	message := func(id string) []byte {
+		return []byte(`{"op":0,"s":` + id + `,"t":"MESSAGE_CREATE","d":{"id":"` + id + `","channel_id":"2","content":"hello"}}`)
+	}
+	s.Lock()
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.onEventForConnection(nil, websocket.TextMessage, message("1"))
+		done <- err
+	}()
+	waitForDispatchBlockedOnSessionLock(t)
+	var seen []string
+	s.AddHandler(func(_ *Session, m *MessageCreate) { seen = append(seen, m.ID+m.Content) })
+	s.AddHandler(func(_ *Session, i interface{}) {
+		if m, ok := i.(*MessageCreate); ok {
+			seen = append(seen, m.ID+m.Content)
+		}
+	})
+	s.AddHandler(func(_ *Session, e *Event) {
+		seen = append(seen, e.Struct.(*MessageCreate).ID+e.Struct.(*MessageCreate).Content)
+	})
+	s.Unlock()
+	if err = <-done; err != nil {
+		t.Fatal(err)
+	}
+	if channel, err := s.State.Channel("2"); err != nil || channel.LastMessageID != "1" {
+		t.Fatalf("cached channel = %+v, %v; want last message 1", channel, err)
+	}
+	if _, err = s.onEvent(websocket.TextMessage, message("2")); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(seen, []string{"2hello", "2hello", "2hello"}) {
+		t.Fatalf("handlers saw %q, want only message 2", seen)
 	}
 }
 

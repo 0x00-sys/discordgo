@@ -2267,16 +2267,12 @@ func legacyMessageUpdateFields(message *Message) map[string]json.RawMessage {
 }
 
 func messageUpdateCopy(update *MessageUpdate) (*Message, error) {
-	if update.fields == nil {
+	if update.raw == nil {
 		return update.Message, nil
 	}
 
-	data, err := json.Marshal(update.fields)
-	if err != nil {
-		return nil, err
-	}
 	var message Message
-	if err = json.Unmarshal(data, &message); err != nil {
+	if err := json.Unmarshal(update.raw, &message); err != nil {
 		return nil, err
 	}
 	if message.GuildID == "" {
@@ -2316,9 +2312,11 @@ func (s *State) messageUpdate(update *MessageUpdate) error {
 
 		before := *cached
 		update.BeforeUpdate = &before
-		fields := update.fields
-		if fields == nil {
+		var fields map[string]json.RawMessage
+		if update.raw == nil {
 			fields = legacyMessageUpdateFields(message)
+		} else if err = json.Unmarshal(update.raw, &fields); err != nil {
+			return err
 		}
 		updated.Messages[i] = mergeMessageUpdate(cached, message, fields)
 		gc := s.replaceChannel(c, &updated)

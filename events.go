@@ -1,6 +1,7 @@
 package discordgo
 
 import (
+	"bytes"
 	"encoding/json"
 )
 
@@ -209,7 +210,7 @@ type GuildMemberAdd struct {
 // UnmarshalJSON is a helper function to unmarshal GuildMemberAdd object.
 // It keeps the embedded Member's UnmarshalJSON from being promoted onto a nil Member.
 func (e *GuildMemberAdd) UnmarshalJSON(b []byte) error {
-	return json.Unmarshal(b, &e.Member)
+	return unmarshalNullable(b, &e.Member)
 }
 
 // GuildMemberUpdate is the data for a GuildMemberUpdate event.
@@ -225,8 +226,14 @@ type GuildMemberUpdate struct {
 // UnmarshalJSON is a helper function to unmarshal GuildMemberUpdate object.
 // It keeps the embedded Member's UnmarshalJSON from being promoted onto a nil Member.
 func (e *GuildMemberUpdate) UnmarshalJSON(b []byte) error {
-	if err := json.Unmarshal(b, &e.Member); err != nil {
+	if err := unmarshalNullable(b, &e.Member); err != nil {
 		return err
+	}
+	var values [2][]byte
+	scanned := jsonFields{data: b}
+	if scanned.find([]string{"nick", "pending"}, values[:]) {
+		e.nickMissing, e.pendingMissing = values[0] == nil, values[1] == nil
+		return nil
 	}
 	var fields struct {
 		Nick    json.RawMessage `json:"nick"`
@@ -249,7 +256,7 @@ type GuildMemberRemove struct {
 // UnmarshalJSON is a helper function to unmarshal GuildMemberRemove object.
 // It keeps the embedded Member's UnmarshalJSON from being promoted onto a nil Member.
 func (e *GuildMemberRemove) UnmarshalJSON(b []byte) error {
-	return json.Unmarshal(b, &e.Member)
+	return unmarshalNullable(b, &e.Member)
 }
 
 // GuildRoleCreate is the data for a GuildRoleCreate event.
@@ -428,7 +435,7 @@ type MessageCreate struct {
 
 // UnmarshalJSON is a helper function to unmarshal MessageCreate object.
 func (m *MessageCreate) UnmarshalJSON(b []byte) error {
-	if err := json.Unmarshal(b, &m.Message); err != nil {
+	if err := unmarshalNullable(b, &m.Message); err != nil {
 		return err
 	}
 
@@ -441,23 +448,22 @@ type MessageUpdate struct {
 	*Message
 	// BeforeUpdate will be nil if the Message was not previously cached in the state cache.
 	BeforeUpdate *Message `json:"-"`
-	fields       map[string]json.RawMessage
+	// raw is the payload, so State can tell an omitted field from an empty one.
+	raw json.RawMessage
 }
 
 // UnmarshalJSON is a helper function to unmarshal MessageUpdate object.
 func (m *MessageUpdate) UnmarshalJSON(b []byte) error {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(b, &fields); err != nil {
-		return err
-	}
-
 	var message *Message
-	if err := json.Unmarshal(b, &message); err != nil {
+	if err := unmarshalNullable(b, &message); err != nil {
 		return err
 	}
 
 	m.Message = message
-	m.fields = fields
+	m.raw = nil
+	if message != nil {
+		m.raw = bytes.Clone(b)
+	}
 	linkMessageMemberUser(m.Message)
 	return nil
 }
@@ -482,7 +488,7 @@ type MessageDelete struct {
 
 // UnmarshalJSON is a helper function to unmarshal MessageDelete object.
 func (m *MessageDelete) UnmarshalJSON(b []byte) error {
-	return json.Unmarshal(b, &m.Message)
+	return unmarshalNullable(b, &m.Message)
 }
 
 // MessageReactionAdd is the data for a MessageReactionAdd event.
@@ -517,18 +523,14 @@ type PresenceUpdate struct {
 
 // UnmarshalJSON retains which nullable fields the partial user supplied.
 func (p *PresenceUpdate) UnmarshalJSON(data []byte) error {
-	type presenceUpdate PresenceUpdate
-	var decoded presenceUpdate
-	err := json.Unmarshal(data, &decoded)
-	// Gateway handlers also receive partially decoded events after a type error.
-	*p = PresenceUpdate(decoded)
-	if err != nil {
-		return err
-	}
-	// Most presence updates carry only the user ID. Skip the second pass
-	// when the payload cannot contain either key.
-	if !presenceMayHaveUserFields(data) {
+	if scanPresenceUpdate(data, p) {
 		return nil
+	}
+	// Gateway handlers also receive partially decoded events after a type error.
+	type presenceUpdate PresenceUpdate
+	*p = PresenceUpdate{}
+	if err := json.Unmarshal(data, (*presenceUpdate)(p)); err != nil {
+		return err
 	}
 	var fields struct {
 		User struct {
@@ -542,44 +544,6 @@ func (p *PresenceUpdate) UnmarshalJSON(data []byte) error {
 	p.avatarPresent = len(fields.User.Avatar) != 0
 	p.globalNamePresent = len(fields.User.GlobalName) != 0
 	return nil
-}
-
-// presenceMayHaveUserFields reports whether data might hold an "avatar" or
-// "global_name" key anywhere. encoding/json matches keys case-insensitively,
-// so the check ignores ASCII case; no non-ASCII rune folds to a letter of
-// either name. Any backslash may be an escaped key, so it also counts. False
-// positives only cost the slower full check.
-func presenceMayHaveUserFields(data []byte) bool {
-	for i := 0; i < len(data); i++ {
-		switch data[i] {
-		case '\\':
-			return true
-		case '"':
-			rest := data[i+1:]
-			if quotedJSONNameFold(rest, "avatar") || quotedJSONNameFold(rest, "global_name") {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// quotedJSONNameFold reports whether data starts with name, in any ASCII
-// case, followed by a closing quote. name must be lower case.
-func quotedJSONNameFold(data []byte, name string) bool {
-	if len(data) <= len(name) || data[len(name)] != '"' {
-		return false
-	}
-	for i := 0; i < len(name); i++ {
-		c := data[i]
-		if 'A' <= c && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		if c != name[i] {
-			return false
-		}
-	}
-	return true
 }
 
 // Resumed is the data for a Resumed event.

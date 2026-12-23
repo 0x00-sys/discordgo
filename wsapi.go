@@ -674,7 +674,7 @@ func (s *Session) readGatewayHello(wsConn *websocket.Conn) (messageType int, mes
 }
 
 func (s *Session) openGatewayControlEvent(messageType int, message []byte, expectedOperation int, allowDispatchBeforeExpected bool, expectedEventTypes ...string) error {
-	e, err := decodeGatewayEventWithLimit(messageType, message, s.maxGatewayInflateBytes())
+	e, err := s.parseGatewayMessage(messageType, message)
 	if errors.Is(err, ErrPayloadTooLarge) {
 		return err
 	}
@@ -733,10 +733,19 @@ var gatewayInflateBufferPool = sync.Pool{New: func() interface{} { return new(ga
 // decodeGatewayEvent decodes one gateway payload, inflating it first when it
 // is a zlib compressed binary message. A compressed payload is read to the
 // end of its zlib stream, so a bad checksum or a truncated stream is an
-// error. Event.RawData is a json.RawMessage and gets its own copy of the
-// bytes, so the inflate buffer is reused once decoding returns.
+// error. Event.RawData gets its own copy of the bytes, so the inflate buffer
+// is reused once decoding returns.
 func decodeGatewayEvent(messageType int, message []byte) (*Event, error) {
 	return decodeGatewayEventWithLimit(messageType, message, DefaultMaxGatewayInflateBytes)
+}
+
+// parseGatewayMessage is decodeGatewayEvent with the session's limit. RawData
+// may share memory with message.
+func (s *Session) parseGatewayMessage(messageType int, message []byte) (*Event, error) {
+	if messageType == websocket.BinaryMessage {
+		return decodeGatewayEventWithLimit(messageType, message, s.maxGatewayInflateBytes())
+	}
+	return parseGatewayEvent(message)
 }
 
 func decodeGatewayEventWithLimit(messageType int, message []byte, inflateLimit int64) (*Event, error) {
@@ -764,8 +773,10 @@ func decodeGatewayEventWithLimit(messageType int, message []byte, inflateLimit i
 		message = data
 	}
 
-	var e *Event
-	err := json.Unmarshal(message, &e)
+	e, err := parseGatewayEvent(message)
+	if e != nil {
+		e.RawData = bytes.Clone(e.RawData)
+	}
 	return e, err
 }
 
@@ -1451,13 +1462,14 @@ func (s *Session) onEventForConnection(wsConn *websocket.Conn, messageType int, 
 	return s.onEventForConnectionReleasing(wsConn, messageType, message, nil)
 }
 
-// onEventForConnectionReleasing is onEventForConnection that calls release,
-// when not nil, once message is no longer needed. The decoded Event holds its
-// own copy of the payload, so release runs before any handler.
+// onEventForConnectionReleasing is onEventForConnection for a message in a
+// buffer the caller reuses. It calls release, when not nil, as soon as the
+// buffer is no longer needed: before a reconnect and before handlers that run
+// in this goroutine. Otherwise the caller releases it after the return.
 func (s *Session) onEventForConnectionReleasing(wsConn *websocket.Conn, messageType int, message []byte, release func()) (*Event, error) {
 
 	// Decode the event into an Event struct, inflating it first if needed.
-	e, err := decodeGatewayEventWithLimit(messageType, message, s.maxGatewayInflateBytes())
+	e, err := s.parseGatewayMessage(messageType, message)
 	if err != nil {
 		s.log(LogError, "error decoding websocket message, %s", err)
 		return e, err
@@ -1467,13 +1479,12 @@ func (s *Session) onEventForConnectionReleasing(wsConn *websocket.Conn, messageT
 		s.log(LogError, "error decoding websocket message, %s", err)
 		return nil, err
 	}
-	if release != nil {
-		if e.Operation != 0 && s.LogLevel >= LogWarning {
-			// The unknown Op warning below logs the raw message.
-			// Non-dispatch payloads are small, so keep a copy.
+	if release != nil && e.Operation != 0 {
+		// Non-dispatch payloads are small, so the code below gets a copy.
+		// The unknown Op warning logs the raw message.
+		e.RawData = bytes.Clone(e.RawData)
+		if s.LogLevel >= LogWarning {
 			message = bytes.Clone(message)
-		} else {
-			message = nil
 		}
 		release()
 	}
@@ -1572,18 +1583,44 @@ func (s *Session) onEventForConnectionReleasing(wsConn *websocket.Conn, messageT
 		return e, nil
 	}
 
-	// Map event to registered event handlers and pass it along to any registered handlers.
+	s.dispatchGatewayEvent(wsConn, e, release)
+	return e, nil
+}
+
+// dispatchGatewayEvent applies a dispatch to the session and its state and
+// passes it to the registered handlers. e.RawData may be part of a buffer the
+// caller reuses, so only handlers that receive e get a copy of it.
+func (s *Session) dispatchGatewayEvent(wsConn *websocket.Conn, e *Event, release func()) {
+	ownsRawData := false
+	if release != nil {
+		defer func() {
+			if !ownsRawData {
+				e.RawData = nil
+			}
+		}()
+	}
+
 	// Skip the typed decode when nothing will read the struct. Delivery
 	// below follows this decision: a skipped event goes to no handler at all,
 	// so a handler registered after the check never receives a known event
-	// with a nil Struct. It starts with the next event instead.
+	// with a nil or partial Struct. It starts with the next event instead.
 	eh, registered := registeredInterfaceProviders[e.Type]
-	skipped := registered && !s.typedEventConsumed(e.Type)
-	if registered && !skipped {
+	decode := decodeAll
+	if registered {
+		decode = s.dispatchDecode(e.Type)
+	}
+	if decode == decodeMessageIDs {
+		if m := scanMessageIDs(e.RawData); m != nil {
+			e.Struct = &MessageCreate{Message: m}
+		} else {
+			decode = decodeAll
+		}
+	}
+	if registered && decode == decodeAll {
 		e.Struct = eh.New()
 
 		// Attempt to unmarshal our event.
-		if err = json.Unmarshal(e.RawData, e.Struct); err != nil {
+		if err := unmarshalGatewayStruct(e.RawData, e.Struct); err != nil {
 			s.log(LogError, "error unmarshalling %s event, %s", e.Type, err)
 		}
 	}
@@ -1594,7 +1631,7 @@ func (s *Session) onEventForConnectionReleasing(wsConn *websocket.Conn, messageT
 	s.Lock()
 	if s.wsConn != wsConn {
 		s.Unlock()
-		return e, nil
+		return
 	}
 	atomic.StoreInt64(s.sequence, e.Sequence)
 	var stateErr error
@@ -1614,10 +1651,17 @@ func (s *Session) onEventForConnectionReleasing(wsConn *websocket.Conn, messageT
 	if stateErr != nil {
 		s.log(LogDebug, "error dispatching internal event, %s", stateErr)
 	}
-	if skipped {
-		// No interface{} or *Event handler existed at the check, and
-		// State does not handle *Event, so there is nothing to deliver.
-		return e, nil
+	if decode != decodeAll {
+		// No handler existed at the check, and State does not handle
+		// *Event, so there is nothing to deliver.
+		return
+	}
+
+	if release != nil && s.SyncEvents {
+		// Handlers run here and may block for long. Do not hold the buffer.
+		e.RawData = bytes.Clone(e.RawData)
+		ownsRawData = true
+		release()
 	}
 
 	if e.Struct != nil {
@@ -1636,10 +1680,24 @@ func (s *Session) onEventForConnectionReleasing(wsConn *websocket.Conn, messageT
 	}
 
 	// For legacy reasons, we send the raw event also, this could be useful for handling unknown events.
-	s.handleEvent(eventEventType, e)
-
-	return e, nil
+	for _, t := range [...]string{interfaceEventType, eventEventType} {
+		handlers, onceHandlers := s.eventHandlers(t)
+		if !ownsRawData && len(handlers)+len(onceHandlers) > 0 {
+			e.RawData = bytes.Clone(e.RawData)
+			ownsRawData = true
+		}
+		s.callEventHandlers(handlers, onceHandlers, e)
+	}
 }
+
+// dispatchDecode is how much of a dispatch has to be decoded.
+type dispatchDecode int
+
+const (
+	decodeNothing dispatchDecode = iota
+	decodeMessageIDs
+	decodeAll
+)
 
 // stateIgnoredEventTypes are registered dispatch types State.OnInterface has
 // no case for. READY and VOICE_SERVER_UPDATE are left out because the session
@@ -1678,26 +1736,75 @@ var stateIgnoredEventTypes = map[string]bool{
 	webhooksUpdateEventType:                      true,
 }
 
-// typedEventConsumed reports whether anything will read the typed struct for
-// a dispatch of type t: the session's own READY and voice handling, the state
-// cache, or any typed, interface{}, or *Event handler, including once
-// handlers. The handler check is one read under handlersMu, the same lock
-// add and remove take, so it sees a consistent set of handlers. *Event
-// handlers force decoding, so Event.Struct is never nil for a registered type
-// when they run.
-func (s *Session) typedEventConsumed(t string) bool {
+// dispatchDecode reports what will read the typed struct for a dispatch of
+// type t: the session's own READY and voice handling, the state cache, or any
+// typed, interface{}, or *Event handler, including once handlers. The handler
+// check is one read under handlersMu, the same lock add and remove take, so it
+// sees a consistent set of handlers. *Event handlers force decoding, so
+// Event.Struct is never nil for a registered type when they run.
+func (s *Session) dispatchDecode(t string) dispatchDecode {
 	switch t {
 	case readyEventType, voiceStateUpdateEventType, voiceServerUpdateEventType:
-		return true
+		return decodeAll
 	}
-	if s.StateEnabled && s.State != nil && !stateIgnoredEventTypes[t] {
-		return true
+	if s.hasDispatchHandlers(t) {
+		return decodeAll
 	}
+	if !s.StateEnabled || s.State == nil {
+		return decodeNothing
+	}
+	return s.State.dispatchDecode(t)
+}
+
+func (s *Session) hasDispatchHandlers(t string) bool {
 	s.handlersMu.RLock()
 	defer s.handlersMu.RUnlock()
 	return len(s.handlers[t]) > 0 || len(s.onceHandlers[t]) > 0 ||
 		len(s.handlers[interfaceEventType]) > 0 || len(s.onceHandlers[interfaceEventType]) > 0 ||
 		len(s.handlers[eventEventType]) > 0 || len(s.onceHandlers[eventEventType]) > 0
+}
+
+// dispatchDecode reports what OnInterface reads from a dispatch of type t with
+// the current settings. TestStateDispatchDecodeMatchesOnInterface guards it.
+func (s *State) dispatchDecode(t string) dispatchDecode {
+	if stateIgnoredEventTypes[t] {
+		return decodeNothing
+	}
+	used := true
+	switch t {
+	case messageCreateEventType:
+		if s.MaxMessageCount == 0 {
+			return decodeMessageIDs
+		}
+	case messageUpdateEventType, messageDeleteEventType, messageDeleteBulkEventType,
+		messagePollVoteAddEventType, messagePollVoteRemoveEventType:
+		used = s.MaxMessageCount != 0
+	case messageReactionAddEventType, messageReactionRemoveEventType,
+		messageReactionRemoveAllEventType, messageReactionRemoveEmojiEventType:
+		used = s.MaxMessageCount != 0 && s.TrackMessageReactions
+	case presenceUpdateEventType, guildMembersChunkEventType:
+		used = s.TrackPresences || s.TrackMembers
+	case guildMemberUpdateEventType:
+		used = s.TrackMembers
+	case guildRoleCreateEventType, guildRoleUpdateEventType, guildRoleDeleteEventType:
+		used = s.TrackRoles
+	case guildEmojisUpdateEventType:
+		used = s.TrackEmojis
+	case guildStickersUpdateEventType:
+		used = s.TrackStickers
+	case channelCreateEventType, channelUpdateEventType:
+		used = s.TrackChannels
+	case channelDeleteEventType, channelPinsUpdateEventType:
+		used = s.TrackChannels || s.TrackThreads
+	case threadUpdateEventType, threadDeleteEventType, threadListSyncEventType:
+		used = s.TrackThreads
+	case threadMemberUpdateEventType, threadMembersUpdateEventType:
+		used = s.TrackThreads && s.TrackThreadMembers
+	}
+	if used {
+		return decodeAll
+	}
+	return decodeNothing
 }
 
 func redactedGatewayData(data []byte) string {
