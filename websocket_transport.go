@@ -3,6 +3,7 @@ package discordgo
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
@@ -20,6 +21,22 @@ import (
 // Gorilla wants one pool per buffer size; it is only used with the default.
 var websocketWriteBufferPool = &sync.Pool{}
 
+// gatewayTLSSessions lets a connection resume the TLS session of an earlier
+// one to the same host. That skips the server's certificates, the largest part
+// of the client's work in a handshake.
+var gatewayTLSSessions = tls.NewLRUClientSessionCache(0)
+
+// sharesGatewayTLSSessions leaves out dialers with their own TLS settings, and
+// those with a proxy or dial function, which may exist to keep bots apart: a
+// resumed session tells the server that two connections share a client.
+func sharesGatewayTLSSessions(dialer *websocket.Dialer) bool {
+	if dialer.TLSClientConfig != nil {
+		return false
+	}
+	return dialer == websocket.DefaultDialer ||
+		(dialer.Proxy == nil && dialer.NetDial == nil && dialer.NetDialContext == nil && dialer.NetDialTLSContext == nil)
+}
+
 // dialWebsocket cancels both dialing and the subsequent TLS/HTTP
 // handshake. The pinned websocket dialer uses context for TCP dialing and
 // deadlines, but does not close an established transport on cancellation.
@@ -27,6 +44,9 @@ func dialWebsocket(ctx context.Context, dialer *websocket.Dialer, endpoint strin
 	copyDialer := *dialer
 	if copyDialer.WriteBufferPool == nil && copyDialer.WriteBufferSize == 0 {
 		copyDialer.WriteBufferPool = websocketWriteBufferPool
+	}
+	if sharesGatewayTLSSessions(dialer) {
+		copyDialer.TLSClientConfig = &tls.Config{ClientSessionCache: gatewayTLSSessions}
 	}
 	var httpProxy bool
 	if dialer.Proxy != nil {

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha1"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
@@ -411,5 +412,31 @@ func TestWebsocketHTTPProxyPreservesSuccessfulTunnel(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Dialers that may keep bots apart, or bring their own TLS settings, must not
+// share sessions with other bots.
+func TestGatewayTLSSessionsOnlyForDefaultDialing(t *testing.T) {
+	t.Parallel()
+	var dial failingDialer
+	for _, tc := range []struct {
+		name   string
+		dialer *websocket.Dialer
+		want   bool
+	}{
+		{"default", websocket.DefaultDialer, true},
+		{"timeout only", &websocket.Dialer{HandshakeTimeout: time.Second}, true},
+		{"tls config", &websocket.Dialer{TLSClientConfig: &tls.Config{}}, false},
+		{"proxy", &websocket.Dialer{Proxy: http.ProxyFromEnvironment}, false},
+		{"dial context", &websocket.Dialer{NetDialContext: dial.DialContext}, false},
+		{"dial tls context", &websocket.Dialer{NetDialTLSContext: dial.DialContext}, false},
+	} {
+		if got := sharesGatewayTLSSessions(tc.dialer); got != tc.want {
+			t.Errorf("%s: shares = %t, want %t", tc.name, got, tc.want)
+		}
+	}
+	if websocket.DefaultDialer.TLSClientConfig != nil {
+		t.Error("the default dialer was changed")
 	}
 }
