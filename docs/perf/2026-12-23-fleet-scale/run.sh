@@ -24,8 +24,8 @@ keep() { # keep <file> <command...>
 }
 for file in linux.jsonl host.jsonl bench.txt; do : >"$out/$file"; done
 for _ in $(seq "$runs"); do
-	for suite in Small12 Small50 Records Guild Events Solo Mixed Wide; do keep linux.jsonl linux "TestFleet$suite"; done
-	for suite in Small12 Small50 Guild Events Solo; do keep host.jsonl host "TestFleet$suite"; done
+	for suite in Small12 Small50 Records Guild EventsPlain EventsHandled Solo Mixed Wide; do keep linux.jsonl linux "TestFleet$suite"; done
+	for suite in Small12 Small50 Guild EventsPlain EventsHandled Solo; do keep host.jsonl host "TestFleet$suite"; done
 	for bench in 'StateContention(Paced5k|MaxWriter)$' 'StateLargeGuild.*/members=(10000|100000)$' \
 		'(Gateway.*Dispatch|GatewayListen|DialWebsocketIdleHeap|RequestWithBucketID)$'; do
 		"$bin/host.test" -test.run '^$' -test.bench "$bench" -test.benchmem -test.timeout 20m | grep '^Benchmark' >>"$out/bench.txt"
