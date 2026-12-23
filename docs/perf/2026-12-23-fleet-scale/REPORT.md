@@ -16,7 +16,8 @@ Run everything from the repo root, with nothing else running:
 docs/perf/2026-12-23-fleet-scale/run.sh <output folder> 3
 ```
 
-One pass takes about three minutes. Every suite runs in its own process. The
+The script stops with an error when a test fails or when the digest differs from
+the one in `baseline/`. One pass takes about three minutes. Every suite runs in its own process. The
 data seed is 20261223, so every run sees the same guilds and events.
 
 | Suite | What it does |
@@ -33,6 +34,21 @@ data seed is 20261223, so every run sees the same guilds and events.
 Machine: Apple M4 Pro, 12 cores, 24 GB, macOS (Darwin 27.4.0), Go 1.26.1.
 Linux runs use the same machine through Docker (arm64, 12 CPUs, 11.7 GiB) with
 the image `node:22.23.4-alpine`.
+
+Things to know when reading the numbers:
+
+- The suites small, records and wide first open and close one extra bot. That
+  keeps the REST connection and the root certificates out of the cost per bot.
+  The fake gateway then forgets its TLS sessions, and the gateway URL changes,
+  so the opens that follow start cold. The solo suite does that before every
+  open. The mixed suite has no such first bot.
+- A reconnect counts as done when the client has the connection back and has
+  processed every replayed event.
+- A dropped bot normally waits longer when its last connection was short. The
+  harness turns that off (`gatewayStableAfter`), so every drop counts as an
+  isolated one.
+- A heartbeat counts as missed when it is more than half an interval late, also
+  when it never comes. `beats_min` is the lowest count on any connection.
 
 The noise floor of a metric is (max - min) / median of its three baseline runs.
 

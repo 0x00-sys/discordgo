@@ -2,7 +2,7 @@
 # Runs the fleet measurements. From the repo root:
 #   run.sh <output folder> [runs]
 # Every suite gets its own process. Never run two of these at once.
-set -eu
+set -euo pipefail
 out=$1 runs=${2:-3}
 mkdir -p "$out"
 ulimit -n 65536
@@ -33,3 +33,5 @@ for _ in $(seq "$runs"); do
 done
 linux TestFleetDigest | sed -n 's/^DIGEST //p' >"$out/digest.txt"
 rm -r "$bin"
+grep -q '^total ' "$out/digest.txt"
+cmp "$out/digest.txt" "$(dirname "$0")/baseline/digest.txt"
