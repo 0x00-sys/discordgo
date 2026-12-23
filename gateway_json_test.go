@@ -58,6 +58,16 @@ func FuzzScanGatewayEvent(f *testing.F) {
 	})
 }
 
+func FuzzJSONObjectFields(f *testing.F) {
+	fuzzGatewayJSON(f, func(t *testing.T, data []byte) {
+		got, err := jsonObjectFields(data)
+		var want map[string]json.RawMessage
+		if wantErr := json.Unmarshal(data, &want); (err != nil) != (wantErr != nil) || err == nil && !reflect.DeepEqual(got, want) {
+			t.Fatalf("%q:\ngot  %q, %v\nwant %q, %v", data, got, err, want, wantErr)
+		}
+	})
+}
+
 func FuzzScanMessageIDs(f *testing.F) {
 	fuzzGatewayJSON(f, func(t *testing.T, data []byte) {
 		got := scanMessageIDs(data)

@@ -247,9 +247,26 @@ func (f *jsonFields) find(names []string, values [][]byte) (ok bool) {
 				return false
 			}
 			values[i] = f.value
+			break
 		}
 	}
 	return f.done
+}
+
+// jsonObjectFields returns the fields of a JSON object. The values may share
+// memory with data.
+func jsonObjectFields(data []byte) (map[string]json.RawMessage, error) {
+	fields := make(map[string]json.RawMessage)
+	f := jsonFields{data: data}
+	for f.scan() {
+		fields[string(f.key)] = f.value
+	}
+	if f.done {
+		return fields, nil
+	}
+	fields = nil
+	err := json.Unmarshal(data, &fields)
+	return fields, err
 }
 
 // plainJSONString returns the text of a string value that needs no decoding.

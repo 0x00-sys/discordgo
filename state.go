@@ -2315,7 +2315,7 @@ func (s *State) messageUpdate(update *MessageUpdate) error {
 		var fields map[string]json.RawMessage
 		if update.raw == nil {
 			fields = legacyMessageUpdateFields(message)
-		} else if err = json.Unmarshal(update.raw, &fields); err != nil {
+		} else if fields, err = jsonObjectFields(update.raw); err != nil {
 			return err
 		}
 		updated.Messages[i] = mergeMessageUpdate(cached, message, fields)
