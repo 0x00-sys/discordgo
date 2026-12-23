@@ -717,7 +717,7 @@ func TestFleetServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /api/v9/gateway", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /api/{version}/gateway", func(w http.ResponseWriter, _ *http.Request) {
 		n := f.gateway.Add(1)
 		_, _ = fmt.Fprintf(w, `{"url":%q}`, f.urls[int(n)%len(f.urls)])
 	})
@@ -810,9 +810,7 @@ type fleetClient struct {
 	drops    atomic.Int64
 	started  []int64 // handler start time per event
 	received atomic.Int64
-
-	gateway string // EndpointGateway without the suffix that forget adds
-	forgets int
+	gateway  string // EndpointGateway for this run
 }
 
 func fleetCertificates(t *testing.T, dir string) {
@@ -843,6 +841,7 @@ func fleetCertificates(t *testing.T, dir string) {
 		if i == 2 {
 			cert.KeyUsage, cert.ExtKeyUsage = x509.KeyUsageDigitalSignature, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
 			cert.IPAddresses = []net.IP{net.IPv4(127, 0, 0, 1)}
+			cert.DNSNames = []string{fleetAPIHost}
 		}
 		if parent == nil {
 			parent, parentKey = cert, key
@@ -871,7 +870,14 @@ func fleetLoopback(addr string) bool {
 	return err == nil && net.ParseIP(host).IsLoopback()
 }
 
-var fleetDir string
+// The Linux runs have no network, so they keep EndpointGateway as it is and find
+// this host on loopback. Elsewhere the harness changes EndpointGateway.
+const fleetAPIHost = "discord.com"
+
+var (
+	fleetDir string
+	fleetAPI string // address of the fake API, the REST client is shared by all fleets
+)
 
 // startFleet starts the fake gateway process and points the package at it.
 func startFleet(t *testing.T, layout fleetLayout) *fleetClient {
@@ -894,6 +900,9 @@ func startFleet(t *testing.T, layout fleetLayout) *fleetClient {
 	transport := http.DefaultTransport.(*http.Transport)
 	dial := (&net.Dialer{Timeout: 30 * time.Second}).DialContext
 	guard := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr == fleetAPIHost+":443" {
+			addr = fleetAPI
+		}
 		if !fleetLoopback(addr) {
 			t.Errorf("dial to non-loopback address %s", addr)
 			return nil, fmt.Errorf("fleet: refusing to dial %s", addr)
@@ -951,20 +960,20 @@ func startFleet(t *testing.T, layout fleetLayout) *fleetClient {
 	if err = c.out.Decode(&ports); err != nil {
 		t.Fatal(err)
 	}
+	fleetAPI = ports[0]
 	oldGateway := EndpointGateway
-	c.gateway = "https://" + ports[0] + "/api/v9/gateway"
-	EndpointGateway = c.gateway
 	t.Cleanup(func() { EndpointGateway = oldGateway })
+	if runtime.GOOS != "linux" {
+		EndpointGateway = "https://" + fleetAPI + "/api/v" + APIVersion + "/gateway"
+	}
+	c.gateway = EndpointGateway
 	return c
 }
 
-// forget makes the next open a cold one: the server resumes no TLS session
-// from before, and a cached gateway URL belongs to another endpoint.
+// forget makes the server resume no TLS session from before.
 func (c *fleetClient) forget() {
 	c.t.Helper()
 	c.command(fleetCommand{Cmd: "forget"})
-	c.forgets++
-	EndpointGateway = c.gateway + "?" + strconv.Itoa(c.forgets)
 }
 
 func (c *fleetClient) command(cmd fleetCommand) fleetReply {
@@ -1498,10 +1507,12 @@ func TestFleetSolo(t *testing.T) {
 	c := startFleet(t, fleetLayout{Fixture: "solo", Bots: 1, Channels: 50, Interval: 41250})
 	r := newFleetReport(t, "solo")
 	var opens []float64
-	for range 100 {
+	for i := range 100 {
 		c.sessions = nil
 		c.add(1, true)
+		// Every open is a cold one, with a gateway lookup of its own.
 		c.forget()
+		EndpointGateway = c.gateway + "?" + strconv.Itoa(i)
 		start := time.Now()
 		c.open(0)
 		opens = append(opens, float64(time.Since(start).Microseconds()))
@@ -1514,6 +1525,7 @@ func TestFleetSolo(t *testing.T) {
 			}
 		}
 	}
+	EndpointGateway = c.gateway
 	slices.Sort(opens)
 	r.add("open_p50_us", opens[50])
 	r.add("open_p90_us", opens[90])
