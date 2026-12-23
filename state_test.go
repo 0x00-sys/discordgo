@@ -12691,3 +12691,79 @@ func TestUserVoiceStateOptionalMember(t *testing.T) {
 		}
 	}
 }
+
+// Callers loop over State.Guilds without a lock, so an event must never change
+// a published Guild. Replacing one member may reuse State's own slice, but not
+// one that a caller could be holding.
+func TestStatePublishedGuildNeverChanges(t *testing.T) {
+	session := &Session{StateEnabled: true}
+	for name, expose := range map[string]func(*State) *Guild{
+		"Guild": func(s *State) *Guild {
+			g, _ := s.Guild("g1")
+			return g
+		},
+		"RLock": func(s *State) *Guild {
+			s.RLock()
+			defer s.RUnlock()
+			return s.Guilds[0]
+		},
+		"TryRLock": func(s *State) *Guild {
+			if !s.TryRLock() {
+				return nil
+			}
+			defer s.RUnlock()
+			return s.Guilds[0]
+		},
+		"Lock": func(s *State) *Guild {
+			s.Lock()
+			defer s.Unlock()
+			return s.Guilds[0]
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := NewState()
+			if err := state.GuildAdd(&Guild{ID: "g1", MemberCount: 1}); err != nil {
+				t.Fatal(err)
+			}
+			join := func(id string) {
+				t.Helper()
+				if err := state.OnInterface(session, &GuildMemberAdd{Member: &Member{GuildID: "g1", User: &User{ID: id}}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rename := func(id, name string) {
+				t.Helper()
+				if err := state.OnInterface(session, &GuildMemberUpdate{Member: &Member{GuildID: "g1", User: &User{ID: id, Username: name}}}); err != nil {
+					t.Fatal(err)
+				}
+				if m, err := state.Member("g1", id); err != nil || m.User.Username != name {
+					t.Fatalf("Member = %+v, %v; want name %s", m, err, name)
+				}
+			}
+			for round := 0; round < 3; round++ {
+				join(strconv.Itoa(round) + "a")
+				held := expose(state)
+				if held == nil {
+					t.Fatal("no guild exposed")
+				}
+				before, members := *held, slices.Clone(held.Members)
+				count := held.MemberCount
+				join(strconv.Itoa(round) + "b")
+				rename("0a", strconv.Itoa(round))
+				unlocked := state.Guilds[0]
+				header := *unlocked
+				rename("0a", strconv.Itoa(round)+"again")
+				join(strconv.Itoa(round) + "c")
+				if !reflect.DeepEqual(*unlocked, header) || len(unlocked.Members) != len(before.Members)+1 {
+					t.Fatalf("round %d: event changed a published guild", round)
+				}
+				if !reflect.DeepEqual(*held, before) || !slices.Equal(held.Members, members) {
+					t.Fatalf("round %d: event changed a guild the caller holds", round)
+				}
+				if now := expose(state); now.MemberCount != count+2 {
+					t.Fatalf("round %d: MemberCount = %d, want %d", round, now.MemberCount, count+2)
+				}
+			}
+		})
+	}
+}
