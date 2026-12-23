@@ -460,14 +460,14 @@ func TestDispatchFollowsChangesAfterDecodeCheck(t *testing.T) {
 		s := dispatch(t, message, func(s *Session) {
 			see := func(how string, i interface{}) {
 				if m, ok := i.(*MessageCreate); ok {
-					seen = append(seen, how+" "+m.ID+m.Content)
+					seen = append(seen, how+" "+m.ID+m.Content+m.GuildID)
 				}
 			}
 			s.AddHandler(func(_ *Session, m *MessageCreate) { see("typed", m) })
 			s.AddHandler(func(_ *Session, i interface{}) { see("any", i) })
 			s.AddHandler(func(_ *Session, e *Event) { see("event", e.Struct) })
 		})
-		if want := []string{"any 1hello", "typed 1hello", "event 1hello"}; !slices.Equal(seen, want) {
+		if want := []string{"any 1hello1", "typed 1hello1", "event 1hello1"}; !slices.Equal(seen, want) {
 			t.Errorf("handlers saw %q, want %q", seen, want)
 		}
 		if channel, err := s.State.Channel("2"); err != nil || channel.LastMessageID != "1" {
@@ -476,11 +476,11 @@ func TestDispatchFollowsChangesAfterDecodeCheck(t *testing.T) {
 	})
 	t.Run("skipped event", func(t *testing.T) {
 		var deleted string
-		dispatch(t, `{"op":0,"s":1,"t":"MESSAGE_DELETE","d":{"id":"1","channel_id":"2"}}`, func(s *Session) {
-			s.AddHandler(func(_ *Session, e *MessageDelete) { deleted = e.ID })
+		dispatch(t, `{"op":0,"s":1,"t":"MESSAGE_DELETE","d":{"id":"7","channel_id":"2"}}`, func(s *Session) {
+			s.AddHandler(func(_ *Session, e *MessageDelete) { deleted = e.ID + " in " + e.GuildID })
 		})
-		if deleted != "1" {
-			t.Errorf("handler saw message %q, want 1", deleted)
+		if deleted != "7 in 1" {
+			t.Errorf("handler saw message %q, want 7 in guild 1", deleted)
 		}
 	})
 	t.Run("message cache", func(t *testing.T) {

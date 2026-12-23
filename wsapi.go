@@ -1663,8 +1663,23 @@ func (s *Session) dispatchGatewayEvent(wsConn *websocket.Conn, e *Event, release
 			return
 		}
 		// A handler was added since the check. It must not see a known event
-		// with a nil or partial Struct.
+		// with a nil or partial Struct, nor without the guild IDs that are
+		// filled in along the way.
+		partial, _ := e.Struct.(*MessageCreate)
 		decodeStruct()
+		if m, ok := e.Struct.(*MessageCreate); ok && partial != nil {
+			// State has this message already.
+			if m.Message != nil && m.GuildID == "" {
+				m.GuildID = partial.GuildID
+			}
+		} else {
+			s.Lock()
+			stateErr = s.onInterfaceData(e.Struct)
+			s.Unlock()
+			if stateErr != nil {
+				s.log(LogDebug, "error dispatching internal event, %s", stateErr)
+			}
+		}
 	}
 
 	if release != nil && s.SyncEvents {
