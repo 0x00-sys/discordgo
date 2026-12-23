@@ -1313,63 +1313,59 @@ func (s *State) deleteChannelLocked(channelID string) {
 	s.chanMu.Unlock()
 }
 
-// replaceChannelsLocked swaps in a complete set of channels. Requires
-// s.RWMutex.Lock().
-func (s *State) replaceChannelsLocked(channels map[string]*Channel, owners map[string]*guildCache) {
-	s.chanMu.Lock()
-	s.channelMap = channels
-	s.channelOwners = owners
-	s.chanIndex.replace(&stateIndex{})
-	s.chanMu.Unlock()
+// lookupChannelNode returns the node of a channel with permission fields that
+// are current. It takes only a leaf lock, unless a caller holds State.Lock: that
+// caller may be changing the channel and holds the lock of its guild as well, so
+// permission checks have to wait for it either way.
+func (s *State) lookupChannelNode(channelID string) *stateNode {
+	for {
+		if n := s.chanIndex.lookup(channelID); n != nil && n.epoch == s.externalWriteEpoch.Load() {
+			return n
+		}
+		s.chanMu.Lock()
+		ch := s.channelMap[channelID]
+		n := s.indexChannelLocked(ch)
+		s.chanMu.Unlock()
+		if ch == nil || n != nil {
+			return n
+		}
+		s.RWMutex.RLock()
+		s.RWMutex.RUnlock() //nolint:staticcheck // empty on purpose, waits for State.Unlock
+	}
 }
 
-// lookupChannelNodeSlow builds the node of a channel on its first lookup, or
-// again after State.Lock may have changed it. It takes only a leaf lock, so it
-// also works for a caller that holds State.Lock.
-func (s *State) lookupChannelNodeSlow(channelID string) *stateNode {
-	s.chanMu.Lock()
-	defer s.chanMu.Unlock()
+// indexChannelLocked builds the lookup node of ch, or returns the current one.
+// It returns nil while a caller holds State.Lock and may be changing ch.
+// Requires s.chanMu.
+func (s *State) indexChannelLocked(ch *Channel) *stateNode {
+	// State.Lock takes chanMu once after it made the epoch odd, so an even
+	// epoch stays even for as long as this reads the channel.
 	epoch := s.externalWriteEpoch.Load()
-	n := s.chanIndex.lookup(channelID)
-	if n != nil && n.epoch == epoch {
-		return n
-	}
-	ch := s.channelMap[channelID]
-	if ch == nil {
+	if ch == nil || epoch&1 != 0 {
 		return nil
 	}
-	gc := s.channelOwners[channelID]
+	if n := s.chanIndex.lookup(ch.ID); n != nil && n.epoch == epoch {
+		return n
+	}
+	gc := s.channelOwners[ch.ID]
 	if gc == nil && ch.GuildID != "" {
 		gc, _ = s.lookupGuildLockFree(ch.GuildID)
 	}
-	if epoch&1 != 0 {
-		// The holder of State.Lock may be changing the channel. Do not read
-		// more of it and do not keep the node.
-		return &stateNode{id: channelID, ch: ch, gc: gc}
-	}
-	n = newChannelNode(ch, gc, epoch)
+	n := newChannelNode(ch, gc, epoch)
 	s.chanIndex.set(n)
 	return n
 }
 
-// lookupChannelNode returns the node of a channel with permission fields that
-// match the latest State.Lock, or nil.
-func (s *State) lookupChannelNode(channelID string) *stateNode {
-	if n := s.chanIndex.lookup(channelID); n != nil && n.epoch == s.externalWriteEpoch.Load() {
-		return n
-	}
-	return s.lookupChannelNodeSlow(channelID)
-}
-
+// lookupChannel also works for a caller that holds State.Lock.
 func (s *State) lookupChannel(channelID string) (*Channel, bool) {
-	n := s.chanIndex.lookup(channelID)
-	if n == nil {
-		n = s.lookupChannelNodeSlow(channelID)
+	if n := s.chanIndex.lookup(channelID); n != nil {
+		return n.ch, true
 	}
-	if n == nil {
-		return nil, false
-	}
-	return n.ch, true
+	s.chanMu.Lock()
+	defer s.chanMu.Unlock()
+	ch := s.channelMap[channelID]
+	s.indexChannelLocked(ch)
+	return ch, ch != nil
 }
 
 func nextOwnedSliceCap(needed int) int {

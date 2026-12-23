@@ -3,10 +3,12 @@ package discordgo
 import (
 	"fmt"
 	"math/rand"
+	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type guildSnapshotExpectation struct {
@@ -1139,4 +1141,84 @@ func TestStateLookupsWhileLocked(t *testing.T) {
 	if err != nil || got&PermissionSendMessages != 0 {
 		t.Fatalf("permissions after State.Lock = %d, %v, want no PermissionSendMessages", got, err)
 	}
+}
+
+// A caller of State.Lock may write any channel field, so the first lookup of a
+// channel must not read them meanwhile. The race detector checks that.
+func TestStateFirstChannelLookupDuringExternalWrites(t *testing.T) {
+	state := indexTestState(t)
+	channel := state.channelMap["with"]
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for state.externalWriteEpoch.Load() == 0 {
+			runtime.Gosched()
+		}
+		for i := 0; i < 1000; i++ {
+			if got, err := state.Channel("with"); err != nil || got != channel {
+				t.Errorf("Channel = %p, %v, want %p", got, err, channel)
+				return
+			}
+		}
+		// This one waits for State.Unlock.
+		if _, err := state.UserChannelPermissions("u1", "with"); err != nil {
+			t.Error(err)
+		}
+	}()
+	state.Lock()
+	for i := 0; i < 1000; i++ {
+		channel.GuildID = "elsewhere"
+		runtime.Gosched()
+	}
+	time.Sleep(20 * time.Millisecond)
+	channel.GuildID = "g1"
+	state.Unlock()
+	<-done
+}
+
+// A permission check during READY sees the channel and the guild from before,
+// or both from after.
+func TestStateReadyKeepsChannelsWithTheirGuild(t *testing.T) {
+	const before, after, overwrite = PermissionViewChannel | PermissionAddReactions, PermissionViewChannel | PermissionCreateInstantInvite, PermissionManageChannels
+	ready := func(perms int64, overwrites ...*PermissionOverwrite) *Ready {
+		return &Ready{Guilds: []*Guild{{
+			ID:       "g1",
+			Roles:    []*Role{{ID: "g1", Permissions: perms}},
+			Members:  []*Member{{GuildID: "g1", User: &User{ID: "u1"}}},
+			Channels: []*Channel{{ID: "c1", GuildID: "g1", PermissionOverwrites: overwrites}},
+		}}}
+	}
+	state, session := NewState(), &Session{StateEnabled: true}
+	stop := make(chan struct{})
+	var readers sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				got, err := state.UserChannelPermissions("u1", "c1")
+				if err != nil {
+					continue // The guild was just replaced.
+				}
+				if got &= before | after | overwrite; got != before|overwrite && got != after {
+					t.Errorf("permissions = %d mix two READY events", got)
+					return
+				}
+			}
+		}()
+	}
+	for i := 0; i < 3000 && !t.Failed(); i++ {
+		for _, r := range []*Ready{ready(before, &PermissionOverwrite{ID: "g1", Allow: overwrite}), ready(after)} {
+			if err := state.onReady(session, r); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	close(stop)
+	readers.Wait()
 }
