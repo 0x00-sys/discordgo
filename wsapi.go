@@ -420,10 +420,7 @@ func (s *Session) open(retryCancel <-chan struct{}) error {
 		if err != nil {
 			if s.wsConn == wsConn {
 				s.gatewaySendRateLimiter.stop(wsConn)
-				if s.listening != nil {
-					close(s.listening)
-					s.listening = nil
-				}
+				s.stopListeningLocked()
 				wsConn.Close()
 				s.wsConn = nil
 			}
@@ -532,7 +529,7 @@ func (s *Session) open(retryCancel <-chan struct{}) error {
 	s.listening = make(chan interface{})
 
 	// Start sending heartbeats after Hello while waiting for READY/RESUMED.
-	go s.heartbeat(wsConn, s.listening, h.HeartbeatInterval)
+	s.startHeartbeatLocked(wsConn, s.listening, h.HeartbeatInterval*time.Millisecond)
 	startupReadTimeout := gatewayStartupReadTimeout(s.Dialer)
 
 	s.Unlock()
@@ -1009,101 +1006,97 @@ func (s *Session) HeartbeatLatency() time.Duration {
 
 }
 
-// heartbeat sends regular heartbeats to Discord so it knows the client
-// is still connected.  If you do not send these heartbeats Discord will
-// disconnect the websocket connection after a few seconds.
-func (s *Session) heartbeat(wsConn *websocket.Conn, listening <-chan interface{}, heartbeatIntervalMsec time.Duration) {
-
+// startHeartbeatLocked sends regular heartbeats to Discord so it knows the
+// client is still connected. If you do not send these heartbeats Discord will
+// disconnect the websocket connection after a few seconds. A timer sends them,
+// so an idle connection does not hold a goroutine for it.
+func (s *Session) startHeartbeatLocked(wsConn *websocket.Conn, listening <-chan interface{}, interval time.Duration) {
 	s.log(LogInformational, "called")
 
-	if listening == nil || wsConn == nil {
-		return
-	}
-
-	heartbeatInterval := heartbeatIntervalMsec * time.Millisecond
-	if !waitForInitialHeartbeat(listening, heartbeatInterval) {
-		return
-	}
-
-	var err error
-	ticker := time.NewTicker(heartbeatInterval)
-	defer ticker.Stop()
-
-	for {
-		if isListeningClosed(listening) {
+	delay := initialHeartbeatDelay(interval)
+	next := time.Now().Add(delay)
+	s.heartbeatTimer = time.AfterFunc(delay, func() {
+		if !s.sendHeartbeat(wsConn, listening) {
 			return
 		}
-
-		s.RLock()
-		lastAck := s.lastHeartbeatAck
-		lastSent := s.lastHeartbeatSent
-		gateway := s.gateway
-		s.RUnlock()
-		missedAck := lastAck.Before(lastSent)
-		if !missedAck {
-			sequence := atomic.LoadInt64(s.sequence)
-			s.log(LogDebug, "sending gateway websocket heartbeat seq %d", sequence)
-			s.Lock()
-			if s.wsConn != wsConn {
-				s.Unlock()
-				return
-			}
-			s.lastHeartbeatSent = time.Now()
-			s.LastHeartbeatSent = s.lastHeartbeatSent.UTC()
-			s.Unlock()
-			s.wsMutex.Lock()
-			err = writeGatewayJSONWithDeadline(wsConn, heartbeatOp{1, sequence})
-			s.wsMutex.Unlock()
-		}
-		if err != nil || missedAck {
-			if isListeningClosed(listening) {
-				return
-			}
-			if err != nil {
-				s.log(LogError, "error sending heartbeat to gateway %s, %s", gateway, err)
-			} else {
-				s.log(LogError, "haven't gotten a heartbeat ACK for heartbeat sent %v ago, triggering a reconnection", time.Since(lastSent))
-			}
-			closed, cancel, _ := s.closeWithCodeForConnection(wsConn, websocket.CloseServiceRestart, false)
-			if !closed {
-				return
-			}
-			s.reconnect(cancel)
-			return
-		}
+		next = next.Add(interval)
 		s.Lock()
-		if s.wsConn != wsConn {
-			s.Unlock()
-			return
+		// Close clears the connection and stops the timer under this lock.
+		if s.wsConn == wsConn {
+			s.heartbeatTimer.Reset(time.Until(next))
 		}
-		s.DataReady = true
 		s.Unlock()
+	})
+}
 
-		select {
-		case <-ticker.C:
-			// continue loop and send heartbeat
-		case <-listening:
-			return
-		}
+// stopListeningLocked ends the listener and heartbeats of the current connection.
+func (s *Session) stopListeningLocked() {
+	if s.listening != nil {
+		s.log(LogInformational, "closing listening channel")
+		close(s.listening)
+		s.listening = nil
+	}
+	if s.heartbeatTimer != nil {
+		s.heartbeatTimer.Stop()
+		s.heartbeatTimer = nil
 	}
 }
 
-func waitForInitialHeartbeat(listening <-chan interface{}, heartbeatInterval time.Duration) bool {
-	jitter := gatewayHeartbeatInitialJitter.Load().(func(time.Duration) time.Duration)
-	delay := jitter(heartbeatInterval)
-	if delay <= 0 {
-		return true
-	}
-
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-
-	select {
-	case <-timer.C:
-		return true
-	case <-listening:
+// sendHeartbeat sends one heartbeat, or restarts a connection that did not
+// acknowledge the last one. It reports whether heartbeats should go on.
+func (s *Session) sendHeartbeat(wsConn *websocket.Conn, listening <-chan interface{}) bool {
+	if isListeningClosed(listening) {
 		return false
 	}
+
+	s.RLock()
+	lastAck := s.lastHeartbeatAck
+	lastSent := s.lastHeartbeatSent
+	gateway := s.gateway
+	s.RUnlock()
+	var err error
+	missedAck := lastAck.Before(lastSent)
+	if !missedAck {
+		sequence := atomic.LoadInt64(s.sequence)
+		s.log(LogDebug, "sending gateway websocket heartbeat seq %d", sequence)
+		s.Lock()
+		if s.wsConn != wsConn {
+			s.Unlock()
+			return false
+		}
+		s.lastHeartbeatSent = time.Now()
+		s.LastHeartbeatSent = s.lastHeartbeatSent.UTC()
+		s.Unlock()
+		s.wsMutex.Lock()
+		err = writeGatewayJSONWithDeadline(wsConn, heartbeatOp{1, sequence})
+		s.wsMutex.Unlock()
+	}
+	if err != nil || missedAck {
+		if isListeningClosed(listening) {
+			return false
+		}
+		if err != nil {
+			s.log(LogError, "error sending heartbeat to gateway %s, %s", gateway, err)
+		} else {
+			s.log(LogError, "haven't gotten a heartbeat ACK for heartbeat sent %v ago, triggering a reconnection", time.Since(lastSent))
+		}
+		closed, cancel, _ := s.closeWithCodeForConnection(wsConn, websocket.CloseServiceRestart, false)
+		if closed {
+			s.reconnect(cancel)
+		}
+		return false
+	}
+	s.Lock()
+	defer s.Unlock()
+	if s.wsConn != wsConn {
+		return false
+	}
+	s.DataReady = true
+	return true
+}
+
+func initialHeartbeatDelay(interval time.Duration) time.Duration {
+	return gatewayHeartbeatInitialJitter.Load().(func(time.Duration) time.Duration)(interval)
 }
 
 func randomGatewayHeartbeatInitialJitter(heartbeatInterval time.Duration) time.Duration {
@@ -2704,11 +2697,7 @@ func (s *Session) closeGatewayConnection(wsConn *websocket.Conn, closeCode int, 
 		s.resetGatewayResumeStateLocked()
 	}
 
-	if s.listening != nil {
-		s.log(LogInformational, "closing listening channel")
-		close(s.listening)
-		s.listening = nil
-	}
+	s.stopListeningLocked()
 
 	if s.wsConn != nil {
 		s.gatewaySendRateLimiter.stop(s.wsConn)
