@@ -579,7 +579,7 @@ func (s *Session) open(retryCancel <-chan struct{}) error {
 	s.gatewayOpenedAt = time.Now()
 
 	// Start reading messages from Discord.
-	go s.listen(wsConn, s.listening)
+	s.startListener(wsConn, s.listening)
 
 	s.log(LogInformational, "exiting")
 	return nil
@@ -766,12 +766,33 @@ func decodeGatewayEventWithLimit(messageType int, message []byte, inflateLimit i
 	return e, err
 }
 
-// listen polls the websocket connection for events, it will stop when the
-// listening channel is closed, or an error occurs.
-func (s *Session) listen(wsConn *websocket.Conn, listening <-chan interface{}) {
-
+// startListener polls the websocket connection for events. It stops when the
+// listening channel is closed or an error occurs.
+//
+// Decoding an event doubles the stack of its goroutine, and the runtime cannot
+// shrink it while the goroutine waits in a TLS read. A connection spends nearly
+// all of its life in that wait, so a new goroutine takes over from time to time.
+func (s *Session) startListener(wsConn *websocket.Conn, listening <-chan interface{}) {
 	s.log(LogInformational, "called")
 
+	var listen func()
+	listen = func() {
+		if s.listenUntilRenewal(wsConn, listening) {
+			go listen()
+		}
+	}
+	go listen()
+}
+
+// largeGatewayMessage is the size from which one message is worth a new
+// listener. Decoding that much JSON costs far more than a goroutine.
+const largeGatewayMessage = 8 << 10
+
+// listenUntilRenewal handles messages until the connection ends, or until it
+// is a good time to continue on a new goroutine, which it reports. That is
+// after a large message, such as GUILD_CREATE, and at the first heartbeat ACK
+// that follows any other event.
+func (s *Session) listenUntilRenewal(wsConn *websocket.Conn, listening <-chan interface{}) bool {
 	msgLimit := s.maxGatewayMessageBytes()
 	inflateLimit := s.maxGatewayInflateBytes()
 	applyWebsocketReadLimit(wsConn, msgLimit)
@@ -820,6 +841,7 @@ func (s *Session) listen(wsConn *websocket.Conn, listening <-chan interface{}) {
 		}
 	}
 
+	dispatched := false
 	for {
 
 		messageType, message, err := readBuffer.readMessageWithLimits(wsConn, msgLimit, inflateLimit)
@@ -831,25 +853,29 @@ func (s *Session) listen(wsConn *websocket.Conn, listening <-chan interface{}) {
 				continue
 			}
 			handleReadErr(err)
-			return
+			return false
 		}
 
 		select {
 
 		case <-listening:
 			readBuffer.release()
-			return
+			return false
 
 		default:
 			// The buffer goes back to the pool as soon as the message is
 			// decoded, before handlers run or an Op 7/Op 9 reconnects.
-			_, eventErr := s.onEventForConnectionReleasing(wsConn, messageType, message, releaseReadBuffer)
+			size := len(message)
+			e, eventErr := s.onEventForConnectionReleasing(wsConn, messageType, message, releaseReadBuffer)
 			readBuffer.release()
 			if eventErr != nil && errors.Is(eventErr, ErrPayloadTooLarge) {
 				handleReadErr(eventErr)
-				return
+				return false
 			}
-
+			if size >= largeGatewayMessage || (dispatched && e != nil && e.Operation == 11) {
+				return true
+			}
+			dispatched = dispatched || (e != nil && e.Operation == 0)
 		}
 	}
 }

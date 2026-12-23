@@ -1975,6 +1975,54 @@ func (s *Session) heartbeat(wsConn *websocket.Conn, listening <-chan interface{}
 	}
 }
 
+// listen handles messages on the calling goroutine until the connection ends.
+func (s *Session) listen(wsConn *websocket.Conn, listening <-chan interface{}) {
+	for s.listenUntilRenewal(wsConn, listening) {
+	}
+}
+
+// Large messages and heartbeat ACKs move the listener to a new goroutine. Every
+// event must still arrive once, in order.
+func TestListenerRenewalKeepsEventOrder(t *testing.T) {
+	conn, peer := newGatewayTestConnection(t)
+	session := &Session{SyncEvents: true, sequence: new(int64), wsConn: conn, listening: make(chan interface{})}
+	const events = 400
+	got := make(chan int64, events)
+	session.AddHandler(func(_ *Session, e *Event) { got <- e.Sequence })
+	session.startListener(conn, session.listening)
+
+	go func() {
+		pad := strings.Repeat("x", largeGatewayMessage)
+		for i := 1; i <= events; i++ {
+			text := ""
+			if i%7 == 0 {
+				text = pad
+			}
+			if err := peer.WriteMessage(websocket.TextMessage, fmt.Appendf(nil, `{"op":0,"s":%d,"t":"TEST","d":{"pad":%q}}`, i, text)); err != nil {
+				return
+			}
+			if i%5 == 0 {
+				if err := peer.WriteMessage(websocket.TextMessage, []byte(`{"op":11}`)); err != nil {
+					return
+				}
+			}
+		}
+	}()
+	for want := int64(1); want <= events; want++ {
+		select {
+		case seq := <-got:
+			if seq != want {
+				t.Fatalf("got event %d, want %d", seq, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("event %d did not arrive", want)
+		}
+	}
+	if err := session.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestListenDoesNotCloseReplacementConnection(t *testing.T) {
 	oldConn, oldPeer := newGatewayTestConnection(t)
 	newConn, _ := newGatewayTestConnection(t)
@@ -6497,7 +6545,7 @@ func TestCanceledGatewayReconnectPreservesNewVoice(t *testing.T) {
 		case "called":
 			pc, _, _, _ := runtime.Caller(3)
 			name := runtime.FuncForPC(pc).Name()
-			if strings.HasSuffix(name, ".(*Session).startHeartbeatLocked") || strings.HasSuffix(name, ".(*Session).listen") {
+			if strings.HasSuffix(name, ".(*Session).startHeartbeatLocked") || strings.HasSuffix(name, ".(*Session).startListener") {
 				workersStarted <- struct{}{}
 			}
 		case "successfully reconnected to gateway":
