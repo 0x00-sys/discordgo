@@ -1600,10 +1600,7 @@ func (s *Session) dispatchGatewayEvent(wsConn *websocket.Conn, e *Event, release
 		}()
 	}
 
-	// Skip the typed decode when nothing will read the struct. Delivery
-	// below follows this decision: a skipped event goes to no handler at all,
-	// so a handler registered after the check never receives a known event
-	// with a nil or partial Struct. It starts with the next event instead.
+	// Skip the typed decode when nothing will read the struct.
 	eh, registered := registeredInterfaceProviders[e.Type]
 	decode := decodeAll
 	if registered {
@@ -1616,7 +1613,8 @@ func (s *Session) dispatchGatewayEvent(wsConn *websocket.Conn, e *Event, release
 			decode = decodeAll
 		}
 	}
-	if registered && decode == decodeAll {
+	decodeStruct := func() {
+		decode = decodeAll
 		e.Struct = eh.New()
 
 		// Attempt to unmarshal our event.
@@ -1624,11 +1622,20 @@ func (s *Session) dispatchGatewayEvent(wsConn *websocket.Conn, e *Event, release
 			s.log(LogError, "error unmarshalling %s event, %s", e.Type, err)
 		}
 	}
+	if registered && decode == decodeAll {
+		decodeStruct()
+	}
 
 	// Decode before locking, then apply sequence and internal state atomically
 	// with the connection ownership check. Close/Open may replace the socket
 	// while an old reader is decoding its final dispatch.
 	s.Lock()
+	if decode < s.stateDecodeLocked(e.Type) {
+		// A State setting changed since the check.
+		s.Unlock()
+		decodeStruct()
+		s.Lock()
+	}
 	if s.wsConn != wsConn {
 		s.Unlock()
 		return
@@ -1652,9 +1659,12 @@ func (s *Session) dispatchGatewayEvent(wsConn *websocket.Conn, e *Event, release
 		s.log(LogDebug, "error dispatching internal event, %s", stateErr)
 	}
 	if decode != decodeAll {
-		// No handler existed at the check, and State does not handle
-		// *Event, so there is nothing to deliver.
-		return
+		if decode == decodeNever || !s.hasDispatchHandlers(e.Type) {
+			return
+		}
+		// A handler was added since the check. It must not see a known event
+		// with a nil or partial Struct.
+		decodeStruct()
 	}
 
 	if release != nil && s.SyncEvents {
@@ -1694,7 +1704,11 @@ func (s *Session) dispatchGatewayEvent(wsConn *websocket.Conn, e *Event, release
 type dispatchDecode int
 
 const (
-	decodeNothing dispatchDecode = iota
+	// decodeNever is for events that State has no use for. They go to no
+	// handler that is added after the check.
+	decodeNever dispatchDecode = iota
+	// decodeNothing is for events that State ignores with its current settings.
+	decodeNothing
 	decodeMessageIDs
 	decodeAll
 )
@@ -1750,8 +1764,23 @@ func (s *Session) dispatchDecode(t string) dispatchDecode {
 	if s.hasDispatchHandlers(t) {
 		return decodeAll
 	}
+	if stateIgnoredEventTypes[t] {
+		return decodeNever
+	}
+	if !s.TryRLock() {
+		// Someone may be changing the State settings. Decoding everything is
+		// always right.
+		return decodeAll
+	}
+	defer s.RUnlock()
+	return s.stateDecodeLocked(t)
+}
+
+// stateDecodeLocked reports how much of a dispatch the state cache reads.
+// Requires s.RLock.
+func (s *Session) stateDecodeLocked(t string) dispatchDecode {
 	if !s.StateEnabled || s.State == nil {
-		return decodeNothing
+		return decodeNever
 	}
 	return s.State.dispatchDecode(t)
 }
@@ -1768,7 +1797,7 @@ func (s *Session) hasDispatchHandlers(t string) bool {
 // the current settings. TestStateDispatchDecodeMatchesOnInterface guards it.
 func (s *State) dispatchDecode(t string) dispatchDecode {
 	if stateIgnoredEventTypes[t] {
-		return decodeNothing
+		return decodeNever
 	}
 	used := true
 	switch t {

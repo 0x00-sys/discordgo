@@ -230,8 +230,9 @@ var dispatchDecodePayloads = map[string]string{
 }
 
 // TestStateDispatchDecodeMatchesOnInterface applies an event of every type
-// with every combination of settings, through the dispatcher and through a
-// State that always gets the full event. Both must end up the same.
+// through the dispatcher and through a State that always gets the full event.
+// Both must end up the same. State reads at most two settings for an event, so
+// all of them on, all off, one on and one off covers every case.
 func TestStateDispatchDecodeMatchesOnInterface(t *testing.T) {
 	t.Parallel()
 	newSession := func(settings int) *Session {
@@ -276,7 +277,12 @@ func TestStateDispatchDecodeMatchesOnInterface(t *testing.T) {
 	}
 
 	changed, skipped := map[string]bool{}, map[string]bool{}
-	for settings := range 1 << 10 {
+	const all = 1<<10 - 1
+	combinations := []int{0, all}
+	for i := range 10 {
+		combinations = append(combinations, 1<<i, all&^(1<<i))
+	}
+	for _, settings := range combinations {
 		before := snapshot(newSession(settings))
 		for typ, payload := range dispatchDecodePayloads {
 			got, want := newSession(settings), newSession(settings)
@@ -414,50 +420,76 @@ func TestHandlerRegisteredDuringDispatchGetsRawData(t *testing.T) {
 	}
 }
 
-// State reads only the IDs of a message nobody handles. A handler registered
-// after that decision must not get the partial message.
-func TestHandlerAddedAfterPartialDecodeMissesMessage(t *testing.T) {
-	s, err := New("Bot token")
-	if err != nil {
-		t.Fatal(err)
+// cacheTenMessages runs while the dispatch waits for the session lock, which the
+// race detector cannot know.
+//
+//go:norace
+func cacheTenMessages(s *Session) { s.State.MaxMessageCount = 10 }
+
+// The amount to decode is decided before State sees an event. Handlers and State
+// settings that change after that must still get the whole event.
+func TestDispatchFollowsChangesAfterDecodeCheck(t *testing.T) {
+	// dispatch runs change after the check and before State sees the event.
+	dispatch := func(t *testing.T, event string, change func(s *Session)) *Session {
+		s, err := New("Bot token")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.SyncEvents = true
+		if err = s.State.GuildAdd(&Guild{ID: "1", Channels: []*Channel{{ID: "2", GuildID: "1"}}}); err != nil {
+			t.Fatal(err)
+		}
+		s.RLock()
+		done := make(chan error, 1)
+		go func() {
+			_, err := s.onEventForConnection(nil, websocket.TextMessage, []byte(event))
+			done <- err
+		}()
+		waitForDispatchBlockedOnSessionLock(t)
+		change(s)
+		s.RUnlock()
+		if err = <-done; err != nil {
+			t.Fatal(err)
+		}
+		return s
 	}
-	s.SyncEvents = true
-	if err = s.State.GuildAdd(&Guild{ID: "1", Channels: []*Channel{{ID: "2", GuildID: "1"}}}); err != nil {
-		t.Fatal(err)
-	}
-	message := func(id string) []byte {
-		return []byte(`{"op":0,"s":` + id + `,"t":"MESSAGE_CREATE","d":{"id":"` + id + `","channel_id":"2","content":"hello"}}`)
-	}
-	s.Lock()
-	done := make(chan error, 1)
-	go func() {
-		_, err := s.onEventForConnection(nil, websocket.TextMessage, message("1"))
-		done <- err
-	}()
-	waitForDispatchBlockedOnSessionLock(t)
-	var seen []string
-	s.AddHandler(func(_ *Session, m *MessageCreate) { seen = append(seen, m.ID+m.Content) })
-	s.AddHandler(func(_ *Session, i interface{}) {
-		if m, ok := i.(*MessageCreate); ok {
-			seen = append(seen, m.ID+m.Content)
+	const message = `{"op":0,"s":1,"t":"MESSAGE_CREATE","d":{"id":"1","channel_id":"2","content":"hello","author":{"id":"5"}}}`
+
+	t.Run("handlers", func(t *testing.T) {
+		var seen []string
+		s := dispatch(t, message, func(s *Session) {
+			see := func(how string, i interface{}) {
+				if m, ok := i.(*MessageCreate); ok {
+					seen = append(seen, how+" "+m.ID+m.Content)
+				}
+			}
+			s.AddHandler(func(_ *Session, m *MessageCreate) { see("typed", m) })
+			s.AddHandler(func(_ *Session, i interface{}) { see("any", i) })
+			s.AddHandler(func(_ *Session, e *Event) { see("event", e.Struct) })
+		})
+		if want := []string{"any 1hello", "typed 1hello", "event 1hello"}; !slices.Equal(seen, want) {
+			t.Errorf("handlers saw %q, want %q", seen, want)
+		}
+		if channel, err := s.State.Channel("2"); err != nil || channel.LastMessageID != "1" {
+			t.Errorf("cached channel = %+v, %v; want last message 1", channel, err)
 		}
 	})
-	s.AddHandler(func(_ *Session, e *Event) {
-		seen = append(seen, e.Struct.(*MessageCreate).ID+e.Struct.(*MessageCreate).Content)
+	t.Run("skipped event", func(t *testing.T) {
+		var deleted string
+		dispatch(t, `{"op":0,"s":1,"t":"MESSAGE_DELETE","d":{"id":"1","channel_id":"2"}}`, func(s *Session) {
+			s.AddHandler(func(_ *Session, e *MessageDelete) { deleted = e.ID })
+		})
+		if deleted != "1" {
+			t.Errorf("handler saw message %q, want 1", deleted)
+		}
 	})
-	s.Unlock()
-	if err = <-done; err != nil {
-		t.Fatal(err)
-	}
-	if channel, err := s.State.Channel("2"); err != nil || channel.LastMessageID != "1" {
-		t.Fatalf("cached channel = %+v, %v; want last message 1", channel, err)
-	}
-	if _, err = s.onEvent(websocket.TextMessage, message("2")); err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(seen, []string{"2hello", "2hello", "2hello"}) {
-		t.Fatalf("handlers saw %q, want only message 2", seen)
-	}
+	t.Run("message cache", func(t *testing.T) {
+		s := dispatch(t, message, cacheTenMessages)
+		m, err := s.State.Message("2", "1")
+		if err != nil || m.Content != "hello" || m.Author == nil {
+			t.Errorf("cached message = %+v, %v; want its content and author", m, err)
+		}
+	})
 }
 
 func TestGatewaySkipsDecodeOnlyWhenNothingConsumesEvent(t *testing.T) {
