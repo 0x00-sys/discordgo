@@ -419,8 +419,8 @@ func TestWebsocketHTTPProxyPreservesSuccessfulTunnel(t *testing.T) {
 }
 
 // Dialers that may keep bots apart, or bring their own TLS settings, must not
-// share sessions with other bots.
-func TestGatewayTLSSessionsOnlyForDefaultDialing(t *testing.T) {
+// share sessions with other bots. That includes a changed default dialer.
+func TestGatewaySharesTLSOnlyForDefaultDialing(t *testing.T) {
 	t.Parallel()
 	var dial failingDialer
 	for _, tc := range []struct {
@@ -431,16 +431,31 @@ func TestGatewayTLSSessionsOnlyForDefaultDialing(t *testing.T) {
 		{"default", websocket.DefaultDialer, true},
 		{"timeout only", &websocket.Dialer{HandshakeTimeout: time.Second}, true},
 		{"tls config", &websocket.Dialer{TLSClientConfig: &tls.Config{}}, false},
-		{"proxy", &websocket.Dialer{Proxy: http.ProxyFromEnvironment}, false},
+		{"proxy", &websocket.Dialer{Proxy: http.ProxyURL(&url.URL{})}, false},
+		{"dial", &websocket.Dialer{NetDial: func(string, string) (net.Conn, error) { return nil, nil }}, false},
 		{"dial context", &websocket.Dialer{NetDialContext: dial.DialContext}, false},
 		{"dial tls context", &websocket.Dialer{NetDialTLSContext: dial.DialContext}, false},
 	} {
-		if got := sharesGatewayTLSSessions(tc.dialer); got != tc.want {
+		if got := dialsLikeDefault(tc.dialer); got != tc.want {
 			t.Errorf("%s: shares = %t, want %t", tc.name, got, tc.want)
 		}
 	}
-	if websocket.DefaultDialer.TLSClientConfig != nil {
-		t.Error("the default dialer was changed")
+}
+
+// A proxy function of the caller may count its calls or look at the headers.
+func TestGatewayAsksOwnProxyFunctionOnce(t *testing.T) {
+	t.Parallel()
+	var got []string
+	dialer := *websocket.DefaultDialer
+	dialer.Proxy = func(r *http.Request) (*url.URL, error) {
+		got = append(got, r.URL.Scheme+" "+r.Header.Get("X-Bot"))
+		return nil, errors.New("no proxy left")
+	}
+	if _, err := dialGateway(context.Background(), &dialer, "wss://127.0.0.1:1/", http.Header{"X-Bot": {"7"}}); err == nil || !strings.Contains(err.Error(), "no proxy left") {
+		t.Errorf("dial error = %v", err)
+	}
+	if want := []string{"https 7"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("proxy function saw %q, want %q", got, want)
 	}
 }
 
@@ -453,7 +468,7 @@ func TestDirectGatewayDialVerifiesAndCancels(t *testing.T) {
 	server.Config.ErrorLog = log.New(io.Discard, "", 0)
 	endpoint := "wss" + strings.TrimPrefix(server.URL, "https")
 	var unknown x509.UnknownAuthorityError
-	if conn, err := dialWebsocket(context.Background(), &websocket.Dialer{}, endpoint, nil); err == nil {
+	if conn, err := dialGateway(context.Background(), &websocket.Dialer{}, endpoint, nil); err == nil {
 		_ = conn.Close()
 		t.Fatal("dial accepted an untrusted certificate")
 	} else if !errors.As(err, &unknown) && runtime.GOOS == "linux" {
@@ -479,7 +494,7 @@ func TestDirectGatewayDialVerifiesAndCancels(t *testing.T) {
 		_, _ = io.Copy(io.Discard, conn)
 		_ = conn.Close()
 	}()
-	if _, err = dialWebsocket(ctx, &websocket.Dialer{}, "wss://"+silent.Addr().String(), nil); !errors.Is(err, context.Canceled) {
+	if _, err = dialGateway(ctx, &websocket.Dialer{}, "wss://"+silent.Addr().String(), nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("dial error = %v, want canceled", err)
 	}
 	select {
@@ -487,7 +502,7 @@ func TestDirectGatewayDialVerifiesAndCancels(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the canceled connection was left open")
 	}
-	if _, err = dialWebsocket(context.Background(), &websocket.Dialer{HandshakeTimeout: 20 * time.Millisecond}, "wss://"+silentAddr(t), nil); err == nil {
+	if _, err = dialGateway(context.Background(), &websocket.Dialer{HandshakeTimeout: 20 * time.Millisecond}, "wss://"+silentAddr(t), nil); err == nil {
 		t.Fatal("the handshake timeout did not apply")
 	}
 }
@@ -503,45 +518,19 @@ func silentAddr(t *testing.T) string {
 	return l.Addr().String()
 }
 
-func TestDialsDirectlyOnlyWithoutProxy(t *testing.T) {
-	t.Parallel()
-	var asked *url.URL
-	proxy := func(result *url.URL, err error) *websocket.Dialer {
-		return &websocket.Dialer{Proxy: func(r *http.Request) (*url.URL, error) {
-			asked = r.URL
-			return result, err
-		}}
-	}
-	endpoint, _ := url.Parse("wss://gateway.example/?v=10")
-	for _, tc := range []struct {
-		name   string
-		dialer *websocket.Dialer
-		want   bool
-	}{
-		{"no proxy function", &websocket.Dialer{}, true},
-		{"proxy function without a proxy", proxy(nil, nil), true},
-		{"proxy", proxy(&url.URL{Scheme: "http", Host: "proxy.example"}, nil), false},
-		{"proxy error", proxy(nil, errors.New("no proxy")), false},
-		{"dial context", &websocket.Dialer{NetDialContext: (&failingDialer{}).DialContext}, false},
-	} {
-		if got := dialsDirectly(tc.dialer, endpoint); got != tc.want {
-			t.Errorf("%s: direct = %t, want %t", tc.name, got, tc.want)
-		}
-	}
-	if asked == nil || asked.String() != "https://gateway.example/?v=10" || endpoint.Scheme != "wss" {
-		t.Errorf("proxy function was asked about %v", asked)
-	}
-}
-
-func TestGatewayTLSConfigsAreSharedPerHost(t *testing.T) {
+func TestGatewayTLSConfigsAreSharedPerAddress(t *testing.T) {
 	t.Parallel()
 	var cache tlsConfigCache
-	first := cache.get("a.example")
-	if first.ServerName != "a.example" || first.InsecureSkipVerify || cache.get("a.example") != first || cache.get("b.example") == first {
-		t.Fatal("a host did not get one config of its own")
+	get := func(host string) *tls.Config { return cache.get(&url.URL{Scheme: "wss", Host: host}) }
+	first, other := get("a.example"), get("a.example:444")
+	if first.ServerName != "a.example" || other.ServerName != "a.example" || first.InsecureSkipVerify {
+		t.Fatalf("server names = %q and %q", first.ServerName, other.ServerName)
+	}
+	if get("a.example") != first || other == first || other.ClientSessionCache == first.ClientSessionCache {
+		t.Fatal("an address did not get one config and session of its own")
 	}
 	for i := range 1000 {
-		cache.get(strconv.Itoa(i))
+		get(strconv.Itoa(i))
 	}
 	if len(cache.configs) > 64 {
 		t.Fatalf("%d configs kept", len(cache.configs))

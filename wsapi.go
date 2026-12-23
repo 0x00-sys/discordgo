@@ -385,7 +385,7 @@ func (s *Session) open(retryCancel <-chan struct{}) error {
 	header.Add("accept-encoding", "zlib")
 	dialer := s.Dialer
 	s.Unlock()
-	wsConn, err := dialWebsocket(ctx, dialer, gateway, header)
+	wsConn, err := dialGateway(ctx, dialer, gateway, header)
 	s.Lock()
 	if s.gatewayOpen != gatewayOpen || reconnectCanceled(reconnectCancel) {
 		if wsConn != nil {

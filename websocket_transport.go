@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 
@@ -21,38 +22,10 @@ import (
 // Gorilla wants one pool per buffer size; it is only used with the default.
 var websocketWriteBufferPool = &sync.Pool{}
 
-// gatewayTLSSessions lets a connection resume the TLS session of an earlier
-// one to the same host. That skips the server's certificates, the largest part
-// of the client's work in a handshake.
-var gatewayTLSSessions = tls.NewLRUClientSessionCache(0)
-
-// sharesGatewayTLSSessions leaves out dialers with their own TLS settings, and
-// those with a proxy or dial function, which may exist to keep bots apart: a
-// resumed session tells the server that two connections share a client.
-func sharesGatewayTLSSessions(dialer *websocket.Dialer) bool {
-	if dialer.TLSClientConfig != nil {
-		return false
-	}
-	return dialer == websocket.DefaultDialer ||
-		(dialer.Proxy == nil && dialer.NetDial == nil && dialer.NetDialContext == nil && dialer.NetDialTLSContext == nil)
-}
-
-// dialsDirectly reports whether the default dialer uses no proxy for u.
-func dialsDirectly(dialer *websocket.Dialer, u *url.URL) bool {
-	if dialer.NetDial != nil || dialer.NetDialContext != nil || dialer.NetDialTLSContext != nil {
-		return false
-	}
-	if dialer.Proxy == nil {
-		return true
-	}
-	target := *u
-	target.Scheme = map[string]string{"wss": "https", "ws": "http"}[u.Scheme]
-	proxy, err := dialer.Proxy(&http.Request{Method: http.MethodGet, URL: &target, Host: u.Host, Header: http.Header{}})
-	return err == nil && proxy == nil
-}
-
-// tlsConfigCache holds one client config per gateway host. Configs are never
-// changed once stored.
+// tlsConfigCache holds one client config per host and port. A config is never
+// changed once stored. It keeps the last TLS session of that address, which the
+// next connection resumes: that skips the server's certificates, the largest
+// part of the client's work in a handshake.
 type tlsConfigCache struct {
 	mu      sync.Mutex
 	configs map[string]*tls.Config
@@ -60,18 +33,59 @@ type tlsConfigCache struct {
 
 var gatewayTLSConfigs tlsConfigCache
 
-func (c *tlsConfigCache) get(host string) *tls.Config {
+func (c *tlsConfigCache) get(u *url.URL) *tls.Config {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	config := c.configs[host]
+	config := c.configs[u.Host]
 	if config == nil {
 		if c.configs == nil || len(c.configs) >= 64 {
 			c.configs = map[string]*tls.Config{}
 		}
-		config = &tls.Config{ServerName: host, ClientSessionCache: gatewayTLSSessions}
-		c.configs[host] = config
+		config = &tls.Config{ServerName: u.Hostname(), ClientSessionCache: tls.NewLRUClientSessionCache(1)}
+		c.configs[u.Host] = config
 	}
 	return config
+}
+
+// dialsLikeDefault reports whether dialer connects the way an unchanged default
+// dialer does. All others keep their connections apart: a resumed session tells
+// the server that two connections share a client, and a proxy or dial function
+// may exist to hide that.
+func dialsLikeDefault(dialer *websocket.Dialer) bool {
+	return dialer.TLSClientConfig == nil && dialer.NetDial == nil && dialer.NetDialContext == nil && dialer.NetDialTLSContext == nil &&
+		(dialer.Proxy == nil || reflect.ValueOf(dialer.Proxy).Pointer() == reflect.ValueOf(http.ProxyFromEnvironment).Pointer())
+}
+
+// dialGateway is dialWebsocket for gateway connections, which share a TLS config
+// per address when they use the default settings.
+func dialGateway(ctx context.Context, dialer *websocket.Dialer, endpoint string, header http.Header) (*websocket.Conn, error) {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Scheme != "wss" || !dialsLikeDefault(dialer) {
+		return dialWebsocket(ctx, dialer, endpoint, header)
+	}
+	config := gatewayTLSConfigs.get(u)
+	copyDialer := *dialer
+	copyDialer.TLSClientConfig = config
+	target := *u
+	target.Scheme = "https"
+	if proxy, err := http.ProxyFromEnvironment(&http.Request{URL: &target}); dialer.Proxy == nil || (proxy == nil && err == nil) {
+		// Do the handshake here. The websocket dialer would make every
+		// connection keep its own copy of the config.
+		copyDialer.Proxy = nil
+		copyDialer.NetDialTLSContext = func(dialCtx context.Context, network, address string) (net.Conn, error) {
+			conn, err := (&net.Dialer{}).DialContext(dialCtx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			tlsConn := tls.Client(conn, config)
+			if err = tlsConn.HandshakeContext(dialCtx); err != nil {
+				_ = conn.Close()
+				return nil, err
+			}
+			return tlsConn, nil
+		}
+	}
+	return dialWebsocket(ctx, &copyDialer, endpoint, header)
 }
 
 // dialWebsocket cancels both dialing and the subsequent TLS/HTTP
@@ -81,10 +95,6 @@ func dialWebsocket(ctx context.Context, dialer *websocket.Dialer, endpoint strin
 	copyDialer := *dialer
 	if copyDialer.WriteBufferPool == nil && copyDialer.WriteBufferSize == 0 {
 		copyDialer.WriteBufferPool = websocketWriteBufferPool
-	}
-	sharesTLSSessions := sharesGatewayTLSSessions(dialer)
-	if sharesTLSSessions {
-		copyDialer.TLSClientConfig = &tls.Config{ClientSessionCache: gatewayTLSSessions}
 	}
 	var httpProxy bool
 	if dialer.Proxy != nil {
@@ -120,24 +130,6 @@ func dialWebsocket(ctx context.Context, dialer *websocket.Dialer, endpoint strin
 	if dialer.NetDialTLSContext != nil {
 		copyDialer.NetDialTLSContext = func(dialCtx context.Context, network, address string) (net.Conn, error) {
 			return closeOnCancel(dialer.NetDialTLSContext(dialCtx, network, address))
-		}
-	}
-	if u, err := url.Parse(endpoint); sharesTLSSessions && err == nil && dialsDirectly(dialer, u) {
-		// Do the handshake here with one config for all connections to this
-		// host. The websocket dialer would make each connection keep a clone.
-		config := gatewayTLSConfigs.get(u.Hostname())
-		copyDialer.Proxy = nil
-		copyDialer.NetDialTLSContext = func(dialCtx context.Context, network, address string) (net.Conn, error) {
-			conn, err := copyDialer.NetDialContext(dialCtx, network, address)
-			if err != nil {
-				return nil, err
-			}
-			tlsConn := tls.Client(conn, config)
-			if err = tlsConn.HandshakeContext(dialCtx); err != nil {
-				_ = conn.Close()
-				return nil, err
-			}
-			return tlsConn, nil
 		}
 	}
 	conn, _, err := copyDialer.DialContext(ctx, endpoint, header)

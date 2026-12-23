@@ -24,7 +24,7 @@ func TestGatewayURLCacheSharesOneLookup(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 50 {
 		wg.Go(func() {
-			url, err := cache.get(context.Background(), "endpoint", func() (string, error) {
+			url, err := cache.get(context.Background(), func() (string, error) {
 				<-proceed
 				return fmt.Sprintf("wss://%d/", lookups.Add(1)), nil
 			})
@@ -37,9 +37,9 @@ func TestGatewayURLCacheSharesOneLookup(t *testing.T) {
 	close(proceed)
 	wg.Wait()
 
-	get := func(endpoint, want string) {
+	get := func(want string) {
 		t.Helper()
-		url, err := cache.get(context.Background(), endpoint, func() (string, error) {
+		url, err := cache.get(context.Background(), func() (string, error) {
 			return fmt.Sprintf("wss://%d/", lookups.Add(1)), nil
 		})
 		if err != nil || url != want {
@@ -47,31 +47,23 @@ func TestGatewayURLCacheSharesOneLookup(t *testing.T) {
 		}
 	}
 	cache.drop("wss://other/")
-	get("endpoint", "wss://1/")
+	get("wss://1/")
 	cache.drop("wss://1/")
-	get("endpoint", "wss://2/")
-	get("endpoint", "wss://2/")
-	get("changed endpoint", "wss://3/")
+	get("wss://2/")
+	get("wss://2/")
 }
 
 // A lookup that fails, hangs or is canceled belongs to one session. The others
-// must not fail with it or wait for long.
+// must not fail with it or wait for long, and must not all ask at once.
 func TestGatewayURLCacheDoesNotDependOnOtherSession(t *testing.T) {
 	t.Parallel()
-	ok := func() (string, error) { return "wss://own/", nil }
 	for _, tc := range []struct {
 		name    string
 		maxWait time.Duration
-		first   func(ctx context.Context) (string, error)
+		cancel  bool
 	}{
-		{"failed", time.Minute, func(context.Context) (string, error) {
-			time.Sleep(10 * time.Millisecond)
-			return "", errors.New("lookup failed")
-		}},
-		{"hanging", 10 * time.Millisecond, func(ctx context.Context) (string, error) {
-			<-ctx.Done()
-			return "", ctx.Err()
-		}},
+		{"canceled", time.Minute, true},
+		{"hanging", 10 * time.Millisecond, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cache := &gatewayURLCache{maxWait: tc.maxWait}
@@ -79,31 +71,74 @@ func TestGatewayURLCacheDoesNotDependOnOtherSession(t *testing.T) {
 			started, ended := make(chan struct{}), make(chan struct{})
 			go func() {
 				defer close(ended)
-				if _, err := cache.get(ctx, "endpoint", func() (string, error) {
+				if _, err := cache.get(ctx, func() (string, error) {
 					close(started)
-					return tc.first(ctx)
-				}); err == nil {
-					t.Error("the first lookup did not report its error")
+					<-ctx.Done()
+					return "", ctx.Err()
+				}); !errors.Is(err, context.Canceled) {
+					t.Errorf("first get returned %v", err)
 				}
 			}()
 			<-started
 
-			canceled, cancelWait := context.WithCancel(context.Background())
-			cancelWait()
-			if _, err := cache.get(canceled, "endpoint", ok); tc.maxWait == time.Minute && !errors.Is(err, context.Canceled) {
+			closed, closeSession := context.WithCancel(context.Background())
+			closeSession()
+			if _, err := cache.get(closed, func() (string, error) { return "", closed.Err() }); !errors.Is(err, context.Canceled) {
 				t.Errorf("a closed session kept waiting: %v", err)
 			}
-			if url, err := cache.get(context.Background(), "endpoint", ok); err != nil || url != "wss://own/" {
-				t.Errorf("get = %q, %v", url, err)
+			var lookups atomic.Int32
+			var wg sync.WaitGroup
+			for range 20 {
+				wg.Go(func() {
+					url, err := cache.get(context.Background(), func() (string, error) {
+						lookups.Add(1)
+						return "wss://own/", nil
+					})
+					if err != nil || url != "wss://own/" {
+						t.Errorf("get = %q, %v", url, err)
+					}
+				})
+			}
+			if tc.cancel {
+				time.Sleep(10 * time.Millisecond)
+				cancel()
+			}
+			wg.Wait()
+			if n := lookups.Load(); tc.cancel && n != 1 {
+				t.Errorf("%d sessions asked after the first one was closed, want 1", n)
 			}
 			cancel()
 			<-ended
-			if url, err := cache.get(context.Background(), "endpoint", func() (string, error) {
-				return "", errors.New("the URL was not kept")
-			}); err != nil || url != "wss://own/" {
-				t.Errorf("get after the first lookup ended = %q, %v", url, err)
-			}
 		})
+	}
+}
+
+// An answer that arrives late must not replace a newer one, or bring back a URL
+// that a dial already found dead.
+func TestGatewayURLCacheIgnoresLateAnswers(t *testing.T) {
+	t.Parallel()
+	cache := &gatewayURLCache{maxWait: time.Millisecond}
+	answer, ended := make(chan struct{}), make(chan struct{})
+	started := make(chan struct{})
+	go func() {
+		defer close(ended)
+		if url, err := cache.get(context.Background(), func() (string, error) {
+			close(started)
+			<-answer
+			return "wss://old/", nil
+		}); err != nil || url != "wss://old/" {
+			t.Errorf("slow get = %q, %v", url, err)
+		}
+	}()
+	<-started
+	if url, err := cache.get(context.Background(), func() (string, error) { return "wss://new/", nil }); err != nil || url != "wss://new/" {
+		t.Fatalf("get = %q, %v", url, err)
+	}
+	cache.drop("wss://new/")
+	close(answer)
+	<-ended
+	if cache.url != "" {
+		t.Fatalf("a late answer was kept: %q", cache.url)
 	}
 }
 
@@ -111,6 +146,7 @@ func TestGatewayURLCacheDoesNotDependOnOtherSession(t *testing.T) {
 // asks through that client, and a failed dial makes the next session ask again.
 func TestOpenSharesGatewayLookup(t *testing.T) {
 	var lookups, own atomic.Int32
+	var seen sync.Map // authorization headers
 	server := newGatewayOpenTestServer(t, []byte(`{"op":0,"s":1,"t":"READY","d":{"session_id":"1","user":{"id":"1"},"guilds":[]}}`))
 	defer server.Close()
 	gateway := "ws" + strings.TrimPrefix(server.URL, "http")
@@ -120,12 +156,13 @@ func TestOpenSharesGatewayLookup(t *testing.T) {
 		} else {
 			lookups.Add(1)
 		}
+		seen.Store(r.Header.Get("Authorization"), true)
 		_, _ = fmt.Fprintf(w, `{"url":%q}`, gateway)
 	}))
 	defer api.Close()
-	oldEndpoint := EndpointGateway
-	EndpointGateway = api.URL
-	defer func() { EndpointGateway = oldEndpoint }()
+	oldEndpoint, oldDefault := EndpointGateway, discordGatewayEndpoint
+	EndpointGateway, discordGatewayEndpoint = api.URL, api.URL
+	defer func() { EndpointGateway, discordGatewayEndpoint = oldEndpoint, oldDefault }()
 
 	open := func(change func(*Session)) error {
 		s, err := New("Bot test")
@@ -177,6 +214,18 @@ func TestOpenSharesGatewayLookup(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("after failed dial", 2, 1)
+
+	// Another endpoint may answer every bot differently.
+	EndpointGateway = api.URL + "/own"
+	for _, token := range []string{"Bot a", "Bot b"} {
+		if err := open(func(s *Session) { s.Token = token }); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := seen.Load(token); !ok {
+			t.Errorf("%q did not ask the changed endpoint", token)
+		}
+	}
+	check("changed endpoint", 4, 1)
 }
 
 type failingDialer struct{}
