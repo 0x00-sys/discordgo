@@ -1,117 +1,117 @@
-BenchmarkStateContentionPaced5k-12      	       1	1051951542 ns/op	       125.0 read-p50-ns	       750.0 read-p99-ns	  57134601 reads/s	      4753 writes/s	428552336 B/op	   48626 allocs/op
-BenchmarkStateContentionMaxWriter-12    	       1	1038396750 ns/op	       125.0 read-p50-ns	       792.0 read-p99-ns	  52524400 reads/s	     33720 writes/s	920109960 B/op	  254992 allocs/op
-BenchmarkStateLargeGuildMemberUpdate/members=10000-12         	 3221946	       367.2 ns/op	    1856 B/op	       5 allocs/op
-BenchmarkStateLargeGuildMemberUpdate/members=100000-12        	 3314487	       362.1 ns/op	    1856 B/op	       5 allocs/op
-BenchmarkStateLargeGuildMemberAdd/members=10000-12            	 4393695	       273.8 ns/op	    1376 B/op	       3 allocs/op
-BenchmarkStateLargeGuildMemberAdd/members=100000-12           	 4063455	       287.9 ns/op	    1376 B/op	       3 allocs/op
-BenchmarkStateLargeGuildMemberRemove/members=10000-12         	 3460503	       353.5 ns/op	    1088 B/op	       2 allocs/op
-BenchmarkStateLargeGuildMemberRemove/members=100000-12        	 3346704	       355.6 ns/op	    1088 B/op	       2 allocs/op
-BenchmarkStateLargeGuildPresenceUpdate/members=10000-12       	 4311970	       279.6 ns/op	    1296 B/op	       3 allocs/op
-BenchmarkStateLargeGuildPresenceUpdate/members=100000-12      	 4089651	       287.6 ns/op	    1296 B/op	       3 allocs/op
-BenchmarkRequestWithBucketID-12            	  633402	      1942 ns/op	    3660 B/op	      38 allocs/op
-BenchmarkDialWebsocketIdleHeap-12          	      10	 115042950 ns/op	     17639 heap-B/conn	 5116766 B/op	   22365 allocs/op
-BenchmarkGatewayListen/small-12            	  550795	      1998 ns/op	  79.59 MB/s	     472 B/op	      10 allocs/op
-BenchmarkGatewayListen/32KiB-12            	   10000	    118012 ns/op	 279.12 MB/s	   41368 B/op	      10 allocs/op
-BenchmarkGatewayListen/members_chunk-12    	    6212	    192611 ns/op	 246.18 MB/s	   49693 B/op	      12 allocs/op
-BenchmarkGatewayMembersChunkDispatch/text-12         	    6427	    186428 ns/op	 254.34 MB/s	   49592 B/op	      11 allocs/op
-BenchmarkGatewayMembersChunkDispatch/zlib-12         	    5737	    214491 ns/op	 221.07 MB/s	   50249 B/op	      24 allocs/op
-BenchmarkGatewayCompressedDispatch-12                	  338121	      3607 ns/op	     523 B/op	      11 allocs/op
-BenchmarkGatewayTextDispatch-12                      	 1000000	      1117 ns/op	     512 B/op	      10 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=false/PRESENCE_UPDATE/unhandled-12         	  422612	      2886 ns/op	    1008 B/op	      11 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=false/PRESENCE_UPDATE/unregistered-12      	  406220	      2922 ns/op	    1024 B/op	      11 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=false/PRESENCE_UPDATE/handled-12           	   88615	     13637 ns/op	    5560 B/op	      75 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=false/TYPING_START/unhandled-12            	  556694	      2120 ns/op	     784 B/op	      10 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=false/TYPING_START/unregistered-12         	  545046	      2181 ns/op	     800 B/op	      10 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=false/TYPING_START/handled-12              	  303705	      4034 ns/op	    1184 B/op	      20 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=false/MESSAGE_CREATE/unhandled-12          	  373089	      3177 ns/op	    1008 B/op	      10 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=false/MESSAGE_CREATE/unregistered-12       	  373510	      3259 ns/op	    1024 B/op	      10 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=false/MESSAGE_CREATE/handled-12            	   84993	     14151 ns/op	    4477 B/op	      55 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=true/PRESENCE_UPDATE/unhandled-12          	   84248	     14245 ns/op	    6856 B/op	      78 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=true/PRESENCE_UPDATE/unregistered-12       	  418501	      2952 ns/op	    1024 B/op	      11 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=true/PRESENCE_UPDATE/handled-12            	   85251	     14312 ns/op	    6856 B/op	      78 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=true/TYPING_START/unhandled-12             	  552884	      2161 ns/op	     784 B/op	      10 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=true/TYPING_START/unregistered-12          	  544474	      2186 ns/op	     800 B/op	      10 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=true/TYPING_START/handled-12               	  298872	      4042 ns/op	    1184 B/op	      20 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=true/MESSAGE_CREATE/unhandled-12           	   83492	     14556 ns/op	    5880 B/op	      57 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=true/MESSAGE_CREATE/unregistered-12        	  366672	      3256 ns/op	    1024 B/op	      10 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=true/MESSAGE_CREATE/handled-12             	   83886	     14502 ns/op	    5880 B/op	      57 allocs/op
-BenchmarkGatewayPresenceDispatch/text-12                                            	  496620	      2416 ns/op	     880 B/op	      11 allocs/op
-BenchmarkGatewayPresenceDispatch/zlib-12                                            	  185110	      6487 ns/op	     902 B/op	      12 allocs/op
-BenchmarkStateContentionPaced5k-12      	       1	1019937917 ns/op	       125.0 read-p50-ns	       750.0 read-p99-ns	  56294156 reads/s	      4646 writes/s	416721288 B/op	   46818 allocs/op
-BenchmarkStateContentionMaxWriter-12    	       1	1035813959 ns/op	       125.0 read-p50-ns	       833.0 read-p99-ns	  51038395 reads/s	     47281 writes/s	1157804720 B/op	  351122 allocs/op
-BenchmarkStateLargeGuildMemberUpdate/members=10000-12         	 3187867	       369.2 ns/op	    1856 B/op	       5 allocs/op
-BenchmarkStateLargeGuildMemberUpdate/members=100000-12        	 3319736	       365.3 ns/op	    1856 B/op	       5 allocs/op
-BenchmarkStateLargeGuildMemberAdd/members=10000-12            	 4375789	       276.4 ns/op	    1376 B/op	       3 allocs/op
-BenchmarkStateLargeGuildMemberAdd/members=100000-12           	 4106080	       285.6 ns/op	    1376 B/op	       3 allocs/op
-BenchmarkStateLargeGuildMemberRemove/members=10000-12         	 3420736	       348.5 ns/op	    1088 B/op	       2 allocs/op
-BenchmarkStateLargeGuildMemberRemove/members=100000-12        	 3328173	       358.9 ns/op	    1088 B/op	       2 allocs/op
-BenchmarkStateLargeGuildPresenceUpdate/members=10000-12       	 4307997	       278.9 ns/op	    1296 B/op	       3 allocs/op
-BenchmarkStateLargeGuildPresenceUpdate/members=100000-12      	 4143157	       282.2 ns/op	    1296 B/op	       3 allocs/op
-BenchmarkRequestWithBucketID-12            	  619476	      1907 ns/op	    3660 B/op	      38 allocs/op
-BenchmarkDialWebsocketIdleHeap-12          	      10	 114701333 ns/op	     17681 heap-B/conn	 5134111 B/op	   22422 allocs/op
-BenchmarkGatewayListen/small-12            	  575598	      2063 ns/op	  77.09 MB/s	     472 B/op	      10 allocs/op
-BenchmarkGatewayListen/32KiB-12            	   10000	    117319 ns/op	 280.77 MB/s	   41381 B/op	      10 allocs/op
-BenchmarkGatewayListen/members_chunk-12    	    6304	    192715 ns/op	 246.05 MB/s	   49630 B/op	      12 allocs/op
-BenchmarkGatewayMembersChunkDispatch/text-12         	    6519	    186512 ns/op	 254.23 MB/s	   49592 B/op	      11 allocs/op
-BenchmarkGatewayMembersChunkDispatch/zlib-12         	    5454	    215171 ns/op	 220.37 MB/s	   50149 B/op	      24 allocs/op
-BenchmarkGatewayCompressedDispatch-12                	  333036	      3563 ns/op	     524 B/op	      11 allocs/op
-BenchmarkGatewayTextDispatch-12                      	 1000000	      1126 ns/op	     512 B/op	      10 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=false/PRESENCE_UPDATE/unhandled-12         	  420714	      2875 ns/op	    1008 B/op	      11 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=false/PRESENCE_UPDATE/unregistered-12      	  414667	      2911 ns/op	    1024 B/op	      11 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=false/PRESENCE_UPDATE/handled-12           	   87012	     13780 ns/op	    5560 B/op	      75 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=false/TYPING_START/unhandled-12            	  568926	      2110 ns/op	     784 B/op	      10 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=false/TYPING_START/unregistered-12         	  569937	      2184 ns/op	     800 B/op	      10 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=false/TYPING_START/handled-12              	  301050	      4030 ns/op	    1184 B/op	      20 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=false/MESSAGE_CREATE/unhandled-12          	  366014	      3209 ns/op	    1008 B/op	      10 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=false/MESSAGE_CREATE/unregistered-12       	  369783	      3259 ns/op	    1024 B/op	      10 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=false/MESSAGE_CREATE/handled-12            	   85887	     14139 ns/op	    4477 B/op	      55 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=true/PRESENCE_UPDATE/unhandled-12          	   84523	     14194 ns/op	    6856 B/op	      78 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=true/PRESENCE_UPDATE/unregistered-12       	  396025	      2965 ns/op	    1024 B/op	      11 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=true/PRESENCE_UPDATE/handled-12            	   82893	     14255 ns/op	    6856 B/op	      78 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=true/TYPING_START/unhandled-12             	  554342	      2137 ns/op	     784 B/op	      10 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=true/TYPING_START/unregistered-12          	  553185	      2188 ns/op	     800 B/op	      10 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=true/TYPING_START/handled-12               	  298246	      4054 ns/op	    1184 B/op	      20 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=true/MESSAGE_CREATE/unhandled-12           	   82893	     14488 ns/op	    5880 B/op	      57 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=true/MESSAGE_CREATE/unregistered-12        	  368328	      3275 ns/op	    1024 B/op	      10 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=true/MESSAGE_CREATE/handled-12             	   82618	     14557 ns/op	    5880 B/op	      57 allocs/op
-BenchmarkGatewayPresenceDispatch/text-12                                            	  489066	      2421 ns/op	     880 B/op	      11 allocs/op
-BenchmarkGatewayPresenceDispatch/zlib-12                                            	  185106	      6493 ns/op	     901 B/op	      12 allocs/op
-BenchmarkStateContentionPaced5k-12      	       1	1048919209 ns/op	       125.0 read-p50-ns	       750.0 read-p99-ns	  54028616 reads/s	      4773 writes/s	413415144 B/op	   48668 allocs/op
-BenchmarkStateContentionMaxWriter-12    	       1	1051006625 ns/op	       125.0 read-p50-ns	       791.0 read-p99-ns	  48423263 reads/s	     16827 writes/s	590064600 B/op	  138066 allocs/op
-BenchmarkStateLargeGuildMemberUpdate/members=10000-12         	 2959994	       366.7 ns/op	    1856 B/op	       5 allocs/op
-BenchmarkStateLargeGuildMemberUpdate/members=100000-12        	 3282554	       367.4 ns/op	    1856 B/op	       5 allocs/op
-BenchmarkStateLargeGuildMemberAdd/members=10000-12            	 4240332	       276.7 ns/op	    1376 B/op	       3 allocs/op
-BenchmarkStateLargeGuildMemberAdd/members=100000-12           	 4079080	       292.9 ns/op	    1376 B/op	       3 allocs/op
-BenchmarkStateLargeGuildMemberRemove/members=10000-12         	 3435424	       348.2 ns/op	    1088 B/op	       2 allocs/op
-BenchmarkStateLargeGuildMemberRemove/members=100000-12        	 3333556	       360.7 ns/op	    1088 B/op	       2 allocs/op
-BenchmarkStateLargeGuildPresenceUpdate/members=10000-12       	 4311255	       278.9 ns/op	    1296 B/op	       3 allocs/op
-BenchmarkStateLargeGuildPresenceUpdate/members=100000-12      	 4097041	       285.5 ns/op	    1296 B/op	       3 allocs/op
-BenchmarkRequestWithBucketID-12            	  636190	      1906 ns/op	    3660 B/op	      38 allocs/op
-BenchmarkDialWebsocketIdleHeap-12          	      10	 115255371 ns/op	     17709 heap-B/conn	 5147797 B/op	   22486 allocs/op
-BenchmarkGatewayListen/small-12            	  578990	      2147 ns/op	  74.07 MB/s	     472 B/op	      10 allocs/op
-BenchmarkGatewayListen/32KiB-12            	   10000	    117289 ns/op	 280.84 MB/s	   41355 B/op	      10 allocs/op
-BenchmarkGatewayListen/members_chunk-12    	    5960	    193208 ns/op	 245.42 MB/s	   49652 B/op	      12 allocs/op
-BenchmarkGatewayMembersChunkDispatch/text-12         	    6570	    185082 ns/op	 256.19 MB/s	   49592 B/op	      11 allocs/op
-BenchmarkGatewayMembersChunkDispatch/zlib-12         	    5740	    213897 ns/op	 221.68 MB/s	   50150 B/op	      24 allocs/op
-BenchmarkGatewayCompressedDispatch-12                	  332108	      3565 ns/op	     524 B/op	      11 allocs/op
-BenchmarkGatewayTextDispatch-12                      	 1000000	      1125 ns/op	     512 B/op	      10 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=false/PRESENCE_UPDATE/unhandled-12         	  409603	      2924 ns/op	    1008 B/op	      11 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=false/PRESENCE_UPDATE/unregistered-12      	  419780	      2944 ns/op	    1024 B/op	      11 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=false/PRESENCE_UPDATE/handled-12           	   87429	     13793 ns/op	    5560 B/op	      75 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=false/TYPING_START/unhandled-12            	  577728	      2124 ns/op	     784 B/op	      10 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=false/TYPING_START/unregistered-12         	  553746	      2191 ns/op	     800 B/op	      10 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=false/TYPING_START/handled-12              	  300948	      4036 ns/op	    1184 B/op	      20 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=false/MESSAGE_CREATE/unhandled-12          	  376977	      3205 ns/op	    1008 B/op	      10 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=false/MESSAGE_CREATE/unregistered-12       	  363686	      3264 ns/op	    1024 B/op	      10 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=false/MESSAGE_CREATE/handled-12            	   84745	     14182 ns/op	    4477 B/op	      55 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=true/PRESENCE_UPDATE/unhandled-12          	   84183	     14227 ns/op	    6856 B/op	      78 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=true/PRESENCE_UPDATE/unregistered-12       	  411271	      2946 ns/op	    1024 B/op	      11 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=true/PRESENCE_UPDATE/handled-12            	   84351	     14260 ns/op	    6856 B/op	      78 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=true/TYPING_START/unhandled-12             	  571254	      2157 ns/op	     784 B/op	      10 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=true/TYPING_START/unregistered-12          	  532962	      2203 ns/op	     800 B/op	      10 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=true/TYPING_START/handled-12               	  292185	      4064 ns/op	    1184 B/op	      20 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=true/MESSAGE_CREATE/unhandled-12           	   83258	     14487 ns/op	    5880 B/op	      57 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=true/MESSAGE_CREATE/unregistered-12        	  366292	      3288 ns/op	    1024 B/op	      10 allocs/op
-BenchmarkGatewayUnconsumedDispatch/state=true/MESSAGE_CREATE/handled-12             	   82269	     14490 ns/op	    5880 B/op	      57 allocs/op
-BenchmarkGatewayPresenceDispatch/text-12                                            	  509316	      2431 ns/op	     880 B/op	      11 allocs/op
-BenchmarkGatewayPresenceDispatch/zlib-12                                            	  184990	      6482 ns/op	     899 B/op	      12 allocs/op
+BenchmarkStateContentionPaced5k-12      	       1	1035861792 ns/op	       125.0 read-p50-ns	       750.0 read-p99-ns	  56581579 reads/s	      4588 writes/s	414515184 B/op	   46938 allocs/op
+BenchmarkStateContentionMaxWriter-12    	       1	1055278167 ns/op	       125.0 read-p50-ns	       792.0 read-p99-ns	  53954986 reads/s	     17318 writes/s	667089952 B/op	  144495 allocs/op
+BenchmarkStateLargeGuildMemberUpdate/members=10000-12         	 3190671	       366.9 ns/op	    1856 B/op	       5 allocs/op
+BenchmarkStateLargeGuildMemberUpdate/members=100000-12        	 3314480	       366.3 ns/op	    1856 B/op	       5 allocs/op
+BenchmarkStateLargeGuildMemberAdd/members=10000-12            	 4368340	       276.6 ns/op	    1376 B/op	       3 allocs/op
+BenchmarkStateLargeGuildMemberAdd/members=100000-12           	 4074600	       286.7 ns/op	    1376 B/op	       3 allocs/op
+BenchmarkStateLargeGuildMemberRemove/members=10000-12         	 3470506	       347.5 ns/op	    1088 B/op	       2 allocs/op
+BenchmarkStateLargeGuildMemberRemove/members=100000-12        	 3380430	       360.2 ns/op	    1088 B/op	       2 allocs/op
+BenchmarkStateLargeGuildPresenceUpdate/members=10000-12       	 4307448	       282.8 ns/op	    1296 B/op	       3 allocs/op
+BenchmarkStateLargeGuildPresenceUpdate/members=100000-12      	 4108729	       285.6 ns/op	    1296 B/op	       3 allocs/op
+BenchmarkRequestWithBucketID-12            	  607332	      1907 ns/op	    3660 B/op	      38 allocs/op
+BenchmarkDialWebsocketIdleHeap-12          	      10	 114713142 ns/op	     17658 heap-B/conn	 5125764 B/op	   22413 allocs/op
+BenchmarkGatewayListen/small-12            	  608038	      2059 ns/op	  77.21 MB/s	     472 B/op	      10 allocs/op
+BenchmarkGatewayListen/32KiB-12            	   10000	    117640 ns/op	 280.01 MB/s	   41341 B/op	      10 allocs/op
+BenchmarkGatewayListen/members_chunk-12    	    6182	    192432 ns/op	 246.41 MB/s	   49651 B/op	      12 allocs/op
+BenchmarkGatewayMembersChunkDispatch/text-12         	    6572	    185810 ns/op	 255.19 MB/s	   49592 B/op	      11 allocs/op
+BenchmarkGatewayMembersChunkDispatch/zlib-12         	    5409	    215628 ns/op	 219.90 MB/s	   50240 B/op	      24 allocs/op
+BenchmarkGatewayCompressedDispatch-12                	  335678	      3561 ns/op	     524 B/op	      11 allocs/op
+BenchmarkGatewayTextDispatch-12                      	 1000000	      1111 ns/op	     512 B/op	      10 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=false/PRESENCE_UPDATE/unhandled-12         	  430938	      2880 ns/op	    1008 B/op	      11 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=false/PRESENCE_UPDATE/unregistered-12      	  393783	      2948 ns/op	    1024 B/op	      11 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=false/PRESENCE_UPDATE/handled-12           	   87404	     13732 ns/op	    5560 B/op	      75 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=false/TYPING_START/unhandled-12            	  556357	      2133 ns/op	     784 B/op	      10 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=false/TYPING_START/unregistered-12         	  550212	      2196 ns/op	     800 B/op	      10 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=false/TYPING_START/handled-12              	  295862	      4049 ns/op	    1184 B/op	      20 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=false/MESSAGE_CREATE/unhandled-12          	  375913	      3198 ns/op	    1008 B/op	      10 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=false/MESSAGE_CREATE/unregistered-12       	  365643	      3227 ns/op	    1024 B/op	      10 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=false/MESSAGE_CREATE/handled-12            	   85324	     14083 ns/op	    4477 B/op	      55 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=true/PRESENCE_UPDATE/unhandled-12          	   84639	     14145 ns/op	    6856 B/op	      78 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=true/PRESENCE_UPDATE/unregistered-12       	  411114	      2962 ns/op	    1024 B/op	      11 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=true/PRESENCE_UPDATE/handled-12            	   85263	     14223 ns/op	    6856 B/op	      78 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=true/TYPING_START/unhandled-12             	  561140	      2140 ns/op	     784 B/op	      10 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=true/TYPING_START/unregistered-12          	  535486	      2200 ns/op	     800 B/op	      10 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=true/TYPING_START/handled-12               	  288235	      4075 ns/op	    1184 B/op	      20 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=true/MESSAGE_CREATE/unhandled-12           	   83310	     14437 ns/op	    5880 B/op	      57 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=true/MESSAGE_CREATE/unregistered-12        	  360987	      3278 ns/op	    1024 B/op	      10 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=true/MESSAGE_CREATE/handled-12             	   82917	     14437 ns/op	    5880 B/op	      57 allocs/op
+BenchmarkGatewayPresenceDispatch/text-12                                            	  492573	      2422 ns/op	     880 B/op	      11 allocs/op
+BenchmarkGatewayPresenceDispatch/zlib-12                                            	  190464	      6463 ns/op	     898 B/op	      12 allocs/op
+BenchmarkStateContentionPaced5k-12      	       1	1042242291 ns/op	       125.0 read-p50-ns	       750.0 read-p99-ns	  56748700 reads/s	      4796 writes/s	432060256 B/op	   48985 allocs/op
+BenchmarkStateContentionMaxWriter-12    	       1	1042728666 ns/op	       125.0 read-p50-ns	       833.0 read-p99-ns	  49237108 reads/s	     44252 writes/s	1067358912 B/op	  329702 allocs/op
+BenchmarkStateLargeGuildMemberUpdate/members=10000-12         	 3218012	       366.3 ns/op	    1856 B/op	       5 allocs/op
+BenchmarkStateLargeGuildMemberUpdate/members=100000-12        	 3329762	       362.5 ns/op	    1856 B/op	       5 allocs/op
+BenchmarkStateLargeGuildMemberAdd/members=10000-12            	 4402070	       274.9 ns/op	    1376 B/op	       3 allocs/op
+BenchmarkStateLargeGuildMemberAdd/members=100000-12           	 4125506	       285.4 ns/op	    1376 B/op	       3 allocs/op
+BenchmarkStateLargeGuildMemberRemove/members=10000-12         	 3392062	       350.5 ns/op	    1088 B/op	       2 allocs/op
+BenchmarkStateLargeGuildMemberRemove/members=100000-12        	 3356223	       360.4 ns/op	    1088 B/op	       2 allocs/op
+BenchmarkStateLargeGuildPresenceUpdate/members=10000-12       	 4342682	       280.2 ns/op	    1296 B/op	       3 allocs/op
+BenchmarkStateLargeGuildPresenceUpdate/members=100000-12      	 4129525	       285.7 ns/op	    1296 B/op	       3 allocs/op
+BenchmarkRequestWithBucketID-12            	  617998	      1904 ns/op	    3660 B/op	      38 allocs/op
+BenchmarkDialWebsocketIdleHeap-12          	      10	 114160338 ns/op	     17663 heap-B/conn	 5134134 B/op	   22406 allocs/op
+BenchmarkGatewayListen/small-12            	  603255	      2075 ns/op	  76.61 MB/s	     472 B/op	      10 allocs/op
+BenchmarkGatewayListen/32KiB-12            	   10000	    117223 ns/op	 281.00 MB/s	   41341 B/op	      10 allocs/op
+BenchmarkGatewayListen/members_chunk-12    	    6171	    191482 ns/op	 247.63 MB/s	   49651 B/op	      12 allocs/op
+BenchmarkGatewayMembersChunkDispatch/text-12         	    6583	    186198 ns/op	 254.66 MB/s	   49592 B/op	      11 allocs/op
+BenchmarkGatewayMembersChunkDispatch/zlib-12         	    5551	    214877 ns/op	 220.67 MB/s	   50183 B/op	      24 allocs/op
+BenchmarkGatewayCompressedDispatch-12                	  332409	      3599 ns/op	     523 B/op	      11 allocs/op
+BenchmarkGatewayTextDispatch-12                      	 1000000	      1121 ns/op	     512 B/op	      10 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=false/PRESENCE_UPDATE/unhandled-12         	  416035	      2879 ns/op	    1008 B/op	      11 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=false/PRESENCE_UPDATE/unregistered-12      	  401656	      2931 ns/op	    1024 B/op	      11 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=false/PRESENCE_UPDATE/handled-12           	   87433	     13750 ns/op	    5560 B/op	      75 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=false/TYPING_START/unhandled-12            	  561747	      2116 ns/op	     784 B/op	      10 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=false/TYPING_START/unregistered-12         	  548314	      2185 ns/op	     800 B/op	      10 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=false/TYPING_START/handled-12              	  300226	      4074 ns/op	    1184 B/op	      20 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=false/MESSAGE_CREATE/unhandled-12          	  375594	      3213 ns/op	    1008 B/op	      10 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=false/MESSAGE_CREATE/unregistered-12       	  366136	      3272 ns/op	    1024 B/op	      10 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=false/MESSAGE_CREATE/handled-12            	   85560	     14123 ns/op	    4477 B/op	      55 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=true/PRESENCE_UPDATE/unhandled-12          	   84648	     14112 ns/op	    6856 B/op	      78 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=true/PRESENCE_UPDATE/unregistered-12       	  412300	      2952 ns/op	    1024 B/op	      11 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=true/PRESENCE_UPDATE/handled-12            	   84428	     14272 ns/op	    6856 B/op	      78 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=true/TYPING_START/unhandled-12             	  573014	      2143 ns/op	     784 B/op	      10 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=true/TYPING_START/unregistered-12          	  541160	      2212 ns/op	     800 B/op	      10 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=true/TYPING_START/handled-12               	  292683	      4075 ns/op	    1184 B/op	      20 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=true/MESSAGE_CREATE/unhandled-12           	   82580	     14676 ns/op	    5880 B/op	      57 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=true/MESSAGE_CREATE/unregistered-12        	  364734	      3290 ns/op	    1024 B/op	      10 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=true/MESSAGE_CREATE/handled-12             	   82942	     14593 ns/op	    5880 B/op	      57 allocs/op
+BenchmarkGatewayPresenceDispatch/text-12                                            	  502993	      2413 ns/op	     880 B/op	      11 allocs/op
+BenchmarkGatewayPresenceDispatch/zlib-12                                            	  188368	      6483 ns/op	     898 B/op	      12 allocs/op
+BenchmarkStateContentionPaced5k-12      	       1	1073939833 ns/op	       125.0 read-p50-ns	       750.0 read-p99-ns	  56088824 reads/s	      4591 writes/s	434621840 B/op	   48593 allocs/op
+BenchmarkStateContentionMaxWriter-12    	       1	1020509458 ns/op	       125.0 read-p50-ns	       833.0 read-p99-ns	  52282385 reads/s	     34772 writes/s	924084232 B/op	  259546 allocs/op
+BenchmarkStateLargeGuildMemberUpdate/members=10000-12         	 3245031	       369.3 ns/op	    1856 B/op	       5 allocs/op
+BenchmarkStateLargeGuildMemberUpdate/members=100000-12        	 3306000	       368.7 ns/op	    1856 B/op	       5 allocs/op
+BenchmarkStateLargeGuildMemberAdd/members=10000-12            	 4361354	       272.7 ns/op	    1376 B/op	       3 allocs/op
+BenchmarkStateLargeGuildMemberAdd/members=100000-12           	 4201074	       285.7 ns/op	    1376 B/op	       3 allocs/op
+BenchmarkStateLargeGuildMemberRemove/members=10000-12         	 3412405	       346.0 ns/op	    1088 B/op	       2 allocs/op
+BenchmarkStateLargeGuildMemberRemove/members=100000-12        	 3283641	       354.5 ns/op	    1088 B/op	       2 allocs/op
+BenchmarkStateLargeGuildPresenceUpdate/members=10000-12       	 4340356	       276.9 ns/op	    1296 B/op	       3 allocs/op
+BenchmarkStateLargeGuildPresenceUpdate/members=100000-12      	 4070895	       286.0 ns/op	    1296 B/op	       3 allocs/op
+BenchmarkRequestWithBucketID-12            	  596949	      1927 ns/op	    3660 B/op	      38 allocs/op
+BenchmarkDialWebsocketIdleHeap-12          	      10	 115098642 ns/op	     17644 heap-B/conn	 5124802 B/op	   22409 allocs/op
+BenchmarkGatewayListen/small-12            	  539776	      2127 ns/op	  74.76 MB/s	     472 B/op	      10 allocs/op
+BenchmarkGatewayListen/32KiB-12            	   10000	    117134 ns/op	 281.22 MB/s	   41381 B/op	      10 allocs/op
+BenchmarkGatewayListen/members_chunk-12    	    6308	    192458 ns/op	 246.38 MB/s	   49650 B/op	      12 allocs/op
+BenchmarkGatewayMembersChunkDispatch/text-12         	    6663	    185483 ns/op	 255.64 MB/s	   49592 B/op	      11 allocs/op
+BenchmarkGatewayMembersChunkDispatch/zlib-12         	    5588	    214685 ns/op	 220.87 MB/s	   50160 B/op	      24 allocs/op
+BenchmarkGatewayCompressedDispatch-12                	  337334	      3594 ns/op	     523 B/op	      11 allocs/op
+BenchmarkGatewayTextDispatch-12                      	 1000000	      1112 ns/op	     512 B/op	      10 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=false/PRESENCE_UPDATE/unhandled-12         	  415171	      2868 ns/op	    1008 B/op	      11 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=false/PRESENCE_UPDATE/unregistered-12      	  405690	      2939 ns/op	    1024 B/op	      11 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=false/PRESENCE_UPDATE/handled-12           	   86967	     13629 ns/op	    5560 B/op	      75 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=false/TYPING_START/unhandled-12            	  574155	      2108 ns/op	     784 B/op	      10 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=false/TYPING_START/unregistered-12         	  530798	      2174 ns/op	     800 B/op	      10 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=false/TYPING_START/handled-12              	  304089	      4037 ns/op	    1184 B/op	      20 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=false/MESSAGE_CREATE/unhandled-12          	  378758	      3219 ns/op	    1008 B/op	      10 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=false/MESSAGE_CREATE/unregistered-12       	  366610	      3262 ns/op	    1024 B/op	      10 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=false/MESSAGE_CREATE/handled-12            	   83968	     14166 ns/op	    4477 B/op	      55 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=true/PRESENCE_UPDATE/unhandled-12          	   84436	     14259 ns/op	    6856 B/op	      78 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=true/PRESENCE_UPDATE/unregistered-12       	  400742	      2958 ns/op	    1024 B/op	      11 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=true/PRESENCE_UPDATE/handled-12            	   84823	     14272 ns/op	    6856 B/op	      78 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=true/TYPING_START/unhandled-12             	  546572	      2132 ns/op	     784 B/op	      10 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=true/TYPING_START/unregistered-12          	  551277	      2192 ns/op	     800 B/op	      10 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=true/TYPING_START/handled-12               	  288314	      4100 ns/op	    1184 B/op	      20 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=true/MESSAGE_CREATE/unhandled-12           	   82819	     14697 ns/op	    5880 B/op	      57 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=true/MESSAGE_CREATE/unregistered-12        	  360678	      3275 ns/op	    1024 B/op	      10 allocs/op
+BenchmarkGatewayUnconsumedDispatch/state=true/MESSAGE_CREATE/handled-12             	   82306	     14657 ns/op	    5880 B/op	      57 allocs/op
+BenchmarkGatewayPresenceDispatch/text-12                                            	  479037	      2417 ns/op	     880 B/op	      11 allocs/op
+BenchmarkGatewayPresenceDispatch/zlib-12                                            	  183602	      6443 ns/op	     898 B/op	      12 allocs/op

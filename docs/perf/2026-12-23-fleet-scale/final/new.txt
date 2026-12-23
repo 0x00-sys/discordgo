@@ -1,0 +1,7 @@
+# New() alone, no handlers, 100,000 calls per run. base = cb916f6 production code, final = 66c24db.
+base  BenchmarkNewSession-12    	  100000	      1137 ns/op	   10008 B/op	      11 allocs/op
+final BenchmarkNewSession-12    	  100000	       483.1 ns/op	    2088 B/op	      10 allocs/op
+base  BenchmarkNewSession-12    	  100000	       928.0 ns/op	   10008 B/op	      11 allocs/op
+final BenchmarkNewSession-12    	  100000	       294.9 ns/op	    2088 B/op	      10 allocs/op
+base  BenchmarkNewSession-12    	  100000	       940.0 ns/op	   10008 B/op	      11 allocs/op
+final BenchmarkNewSession-12    	  100000	       302.8 ns/op	    2088 B/op	      10 allocs/op
