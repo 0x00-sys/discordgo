@@ -37,6 +37,43 @@ func sharesGatewayTLSSessions(dialer *websocket.Dialer) bool {
 		(dialer.Proxy == nil && dialer.NetDial == nil && dialer.NetDialContext == nil && dialer.NetDialTLSContext == nil)
 }
 
+// dialsDirectly reports whether the default dialer uses no proxy for u.
+func dialsDirectly(dialer *websocket.Dialer, u *url.URL) bool {
+	if dialer.NetDial != nil || dialer.NetDialContext != nil || dialer.NetDialTLSContext != nil {
+		return false
+	}
+	if dialer.Proxy == nil {
+		return true
+	}
+	target := *u
+	target.Scheme = map[string]string{"wss": "https", "ws": "http"}[u.Scheme]
+	proxy, err := dialer.Proxy(&http.Request{Method: http.MethodGet, URL: &target, Host: u.Host, Header: http.Header{}})
+	return err == nil && proxy == nil
+}
+
+// tlsConfigCache holds one client config per gateway host. Configs are never
+// changed once stored.
+type tlsConfigCache struct {
+	mu      sync.Mutex
+	configs map[string]*tls.Config
+}
+
+var gatewayTLSConfigs tlsConfigCache
+
+func (c *tlsConfigCache) get(host string) *tls.Config {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	config := c.configs[host]
+	if config == nil {
+		if c.configs == nil || len(c.configs) >= 64 {
+			c.configs = map[string]*tls.Config{}
+		}
+		config = &tls.Config{ServerName: host, ClientSessionCache: gatewayTLSSessions}
+		c.configs[host] = config
+	}
+	return config
+}
+
 // dialWebsocket cancels both dialing and the subsequent TLS/HTTP
 // handshake. The pinned websocket dialer uses context for TCP dialing and
 // deadlines, but does not close an established transport on cancellation.
@@ -45,7 +82,8 @@ func dialWebsocket(ctx context.Context, dialer *websocket.Dialer, endpoint strin
 	if copyDialer.WriteBufferPool == nil && copyDialer.WriteBufferSize == 0 {
 		copyDialer.WriteBufferPool = websocketWriteBufferPool
 	}
-	if sharesGatewayTLSSessions(dialer) {
+	sharesTLSSessions := sharesGatewayTLSSessions(dialer)
+	if sharesTLSSessions {
 		copyDialer.TLSClientConfig = &tls.Config{ClientSessionCache: gatewayTLSSessions}
 	}
 	var httpProxy bool
@@ -82,6 +120,24 @@ func dialWebsocket(ctx context.Context, dialer *websocket.Dialer, endpoint strin
 	if dialer.NetDialTLSContext != nil {
 		copyDialer.NetDialTLSContext = func(dialCtx context.Context, network, address string) (net.Conn, error) {
 			return closeOnCancel(dialer.NetDialTLSContext(dialCtx, network, address))
+		}
+	}
+	if u, err := url.Parse(endpoint); sharesTLSSessions && err == nil && dialsDirectly(dialer, u) {
+		// Do the handshake here with one config for all connections to this
+		// host. The websocket dialer would make each connection keep a clone.
+		config := gatewayTLSConfigs.get(u.Hostname())
+		copyDialer.Proxy = nil
+		copyDialer.NetDialTLSContext = func(dialCtx context.Context, network, address string) (net.Conn, error) {
+			conn, err := copyDialer.NetDialContext(dialCtx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			tlsConn := tls.Client(conn, config)
+			if err = tlsConn.HandshakeContext(dialCtx); err != nil {
+				_ = conn.Close()
+				return nil, err
+			}
+			return tlsConn, nil
 		}
 	}
 	conn, _, err := copyDialer.DialContext(ctx, endpoint, header)

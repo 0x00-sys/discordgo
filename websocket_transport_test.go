@@ -5,11 +5,13 @@ import (
 	"context"
 	"crypto/sha1"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math/rand"
 	"net"
 	"net/http"
@@ -19,6 +21,7 @@ import (
 	"os/exec"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -438,5 +441,109 @@ func TestGatewayTLSSessionsOnlyForDefaultDialing(t *testing.T) {
 	}
 	if websocket.DefaultDialer.TLSClientConfig != nil {
 		t.Error("the default dialer was changed")
+	}
+}
+
+// Direct default connections do their own TLS handshake. It has to verify the
+// server and stop when the caller gives up, like the websocket dialer's does.
+func TestDirectGatewayDialVerifiesAndCancels(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewTLSServer(http.NotFoundHandler())
+	defer server.Close()
+	server.Config.ErrorLog = log.New(io.Discard, "", 0)
+	endpoint := "wss" + strings.TrimPrefix(server.URL, "https")
+	var unknown x509.UnknownAuthorityError
+	if conn, err := dialWebsocket(context.Background(), &websocket.Dialer{}, endpoint, nil); err == nil {
+		_ = conn.Close()
+		t.Fatal("dial accepted an untrusted certificate")
+	} else if !errors.As(err, &unknown) && runtime.GOOS == "linux" {
+		t.Fatalf("dial error = %v, want an unknown authority", err)
+	}
+
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = silent.Close() }()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		conn, err := silent.Accept()
+		if err != nil {
+			return
+		}
+		_, _ = conn.Read(make([]byte, 1)) // The handshake has started.
+		cancel()
+		_, _ = io.Copy(io.Discard, conn)
+		_ = conn.Close()
+	}()
+	if _, err = dialWebsocket(ctx, &websocket.Dialer{}, "wss://"+silent.Addr().String(), nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("dial error = %v, want canceled", err)
+	}
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the canceled connection was left open")
+	}
+	if _, err = dialWebsocket(context.Background(), &websocket.Dialer{HandshakeTimeout: 20 * time.Millisecond}, "wss://"+silentAddr(t), nil); err == nil {
+		t.Fatal("the handshake timeout did not apply")
+	}
+}
+
+// silentAddr listens without ever answering.
+func silentAddr(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	return l.Addr().String()
+}
+
+func TestDialsDirectlyOnlyWithoutProxy(t *testing.T) {
+	t.Parallel()
+	var asked *url.URL
+	proxy := func(result *url.URL, err error) *websocket.Dialer {
+		return &websocket.Dialer{Proxy: func(r *http.Request) (*url.URL, error) {
+			asked = r.URL
+			return result, err
+		}}
+	}
+	endpoint, _ := url.Parse("wss://gateway.example/?v=10")
+	for _, tc := range []struct {
+		name   string
+		dialer *websocket.Dialer
+		want   bool
+	}{
+		{"no proxy function", &websocket.Dialer{}, true},
+		{"proxy function without a proxy", proxy(nil, nil), true},
+		{"proxy", proxy(&url.URL{Scheme: "http", Host: "proxy.example"}, nil), false},
+		{"proxy error", proxy(nil, errors.New("no proxy")), false},
+		{"dial context", &websocket.Dialer{NetDialContext: (&failingDialer{}).DialContext}, false},
+	} {
+		if got := dialsDirectly(tc.dialer, endpoint); got != tc.want {
+			t.Errorf("%s: direct = %t, want %t", tc.name, got, tc.want)
+		}
+	}
+	if asked == nil || asked.String() != "https://gateway.example/?v=10" || endpoint.Scheme != "wss" {
+		t.Errorf("proxy function was asked about %v", asked)
+	}
+}
+
+func TestGatewayTLSConfigsAreSharedPerHost(t *testing.T) {
+	t.Parallel()
+	var cache tlsConfigCache
+	first := cache.get("a.example")
+	if first.ServerName != "a.example" || first.InsecureSkipVerify || cache.get("a.example") != first || cache.get("b.example") == first {
+		t.Fatal("a host did not get one config of its own")
+	}
+	for i := range 1000 {
+		cache.get(strconv.Itoa(i))
+	}
+	if len(cache.configs) > 64 {
+		t.Fatalf("%d configs kept", len(cache.configs))
 	}
 }
