@@ -3,8 +3,11 @@ package discordgo
 import (
 	"encoding/json"
 	"reflect"
+	"slices"
 	"testing"
 	"unsafe"
+
+	"github.com/gorilla/websocket"
 )
 
 func TestGuildCreateReusesLocalIDs(t *testing.T) {
@@ -75,4 +78,40 @@ func TestGuildCreateReusesLocalIDs(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMembersShareRoleIDs(t *testing.T) {
+	t.Parallel()
+	const members = `"members":[{"user":{"id":"1"},"roles":["10","20"]},null,{"user":{"id":"2"},"roles":["20","10"]},{"user":{"id":"3"},"roles":["20"]}]`
+	check := func(t *testing.T, members []*Member) {
+		t.Helper()
+		if len(members) != 4 || members[1] != nil || !slices.Equal(members[0].Roles, []string{"10", "20"}) ||
+			!slices.Equal(members[2].Roles, []string{"20", "10"}) || !slices.Equal(members[3].Roles, []string{"20"}) {
+			t.Fatal("role IDs changed")
+		}
+		first := members[0].Roles
+		if unsafe.StringData(members[2].Roles[1]) != unsafe.StringData(first[0]) ||
+			unsafe.StringData(members[2].Roles[0]) != unsafe.StringData(first[1]) ||
+			unsafe.StringData(members[3].Roles[0]) != unsafe.StringData(first[1]) {
+			t.Fatal("members did not share role IDs")
+		}
+	}
+	s := &Session{SyncEvents: true, sequence: new(int64)}
+	var created *GuildCreate
+	var chunk *GuildMembersChunk
+	s.AddHandler(func(_ *Session, e *GuildCreate) { created = e })
+	s.AddHandler(func(_ *Session, e *GuildMembersChunk) { chunk = e })
+	for _, message := range []string{
+		`{"op":0,"s":1,"t":"GUILD_CREATE","d":{"id":"5","roles":[{"id":"10"}],` + members + `}}`,
+		`{"op":0,"s":2,"t":"GUILD_MEMBERS_CHUNK","d":{"guild_id":"5",` + members + `}}`,
+	} {
+		if _, err := s.onEvent(websocket.TextMessage, []byte(message)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(t, created.Members)
+	if unsafe.StringData(created.Members[0].Roles[0]) != unsafe.StringData(created.Roles[0].ID) {
+		t.Fatal("member did not reuse the ID of its role")
+	}
+	check(t, chunk.Members)
 }
