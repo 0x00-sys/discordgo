@@ -710,6 +710,11 @@ func TestFleetServer(t *testing.T) {
 	})
 	var ports []string
 	config := &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{"h2", "http/1.1"}, DynamicRecordSizingDisabled: f.layout.BigRecord}
+	// The ports stand for one host, but http.Server clones the config for each.
+	// Without a common key a TLS session could only resume on the same port.
+	var ticketKey [32]byte
+	_, _ = rand.Read(ticketKey[:])
+	config.SetSessionTicketKeys([][32]byte{ticketKey})
 	var listeners []net.Listener
 	for range fleetPorts {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
