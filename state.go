@@ -2772,8 +2772,7 @@ func (s *State) onReady(se *Session, r *Ready) (err error) {
 		}
 		s.Ready = ready
 		s.syncCachedUserIDLocked()
-		s.replaceGuildsLocked(&stateIndex{})
-		s.replaceChannelsLocked(nil, nil)
+		s.replaceAllLocked(&stateIndex{}, nil, nil)
 		for _, gc := range oldGuilds {
 			gc.mu.Lock()
 			gc.removed = true
@@ -2838,12 +2837,10 @@ func (s *State) onReady(se *Session, r *Ready) (err error) {
 		addChannels(ready.PrivateChannels, nil)
 	}
 
-	// Publish replacement state before invalidating old caches. Guilds go
-	// first because a channel lookup resolves its guild through the index.
+	// Publish replacement state before invalidating old caches.
 	s.Ready = ready
 	s.syncCachedUserIDLocked()
-	s.replaceGuildsLocked(&guilds)
-	s.replaceChannelsLocked(channels, owners)
+	s.replaceAllLocked(&guilds, channels, owners)
 
 	for _, gc := range oldGuilds {
 		gc.mu.Lock()
@@ -2864,9 +2861,9 @@ func (s *State) onReady(se *Session, r *Ready) (err error) {
 	return nil
 }
 
-// replaceGuildsLocked swaps in a complete set of guilds. Requires
+// replaceAllLocked swaps in a complete set of guilds and channels. Requires
 // s.RWMutex.Lock().
-func (s *State) replaceGuildsLocked(guilds *stateIndex) {
+func (s *State) replaceAllLocked(guilds *stateIndex, channels map[string]*Channel, owners map[string]*guildCache) {
 	for _, st := range s.stripes {
 		if st != nil {
 			st.guildCount = 0
@@ -2879,7 +2876,14 @@ func (s *State) replaceGuildsLocked(guilds *stateIndex) {
 		n.gc.stripe.guildCount++
 		s.activeStripes |= uint64(1) << stateStripeIndex(n.id)
 	}
+	// A first channel lookup finds the guild through the index under chanMu. It
+	// must not pair a channel from before with a guild from after.
+	s.chanMu.Lock()
+	defer s.chanMu.Unlock()
 	s.guildIndex.replace(guilds)
+	s.channelMap = channels
+	s.channelOwners = owners
+	s.chanIndex.replace(&stateIndex{})
 }
 
 // OnInterface handles all events related to states.
