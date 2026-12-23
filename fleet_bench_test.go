@@ -379,7 +379,7 @@ type fleetReply struct {
 	Identify int64
 	Resume   int64
 	Peak     int64 // most accepted connections without a finished handshake
-	Missed   int64 // heartbeats that did not come, on all connections
+	Missed   int64 // heartbeats that did not come, on the current connections
 	Beats    int64
 	MinBeats int64 // fewest heartbeats on one open connection
 	Conns    int64
@@ -392,18 +392,29 @@ type fleetConn struct {
 	seq   *int64
 	ready bool
 
-	last, beats atomic.Int64 // unix nanos and number of heartbeats
+	beat          sync.Mutex
+	last          time.Time // of the last heartbeat, or of Identify
+	beats, missed int64
 }
 
-// missed counts the heartbeats that should have come since the last one. A
-// heartbeat may be half an interval late.
-func (c *fleetConn) missed(interval time.Duration) int64 {
-	last := c.last.Load()
-	if last == 0 {
+// overdue counts the heartbeats that should have come since the last one. A
+// heartbeat may be half an interval late. Requires c.beat.
+func (c *fleetConn) overdue(interval time.Duration) int64 {
+	if c.last.IsZero() {
 		return 0 // not identified yet
 	}
-	since := time.Duration(time.Now().UnixNano() - last)
-	return max(int64((since+interval/2)/interval)-1, 0)
+	return max(int64((time.Since(c.last)+interval/2)/interval)-1, 0)
+}
+
+// alive notes a sign of life, which is a heartbeat or Identify.
+func (c *fleetConn) alive(interval time.Duration, heartbeat bool) {
+	c.beat.Lock()
+	defer c.beat.Unlock()
+	c.missed += c.overdue(interval)
+	c.last = time.Now()
+	if heartbeat {
+		c.beats++
+	}
 }
 
 type fleetServer struct {
@@ -421,8 +432,8 @@ type fleetServer struct {
 	waiting  int    // number of them
 	back     chan struct{}
 
-	gateway, identify, resume, missed, beats, live atomic.Int64
-	inflight, peak                                 atomic.Int64
+	gateway, identify, resume, beats, live atomic.Int64
+	inflight, peak                         atomic.Int64
 }
 
 type fleetHandshake struct {
@@ -530,9 +541,7 @@ func (f *fleetServer) serveWS(w http.ResponseWriter, r *http.Request) {
 		}
 		switch op.Op {
 		case 1:
-			f.missed.Add(c.missed(interval))
-			c.last.Store(time.Now().UnixNano())
-			c.beats.Add(1)
+			c.alive(interval, true)
 			f.beats.Add(1)
 			_ = c.send(11, "", []byte("null"), false, nil)
 		case 2, 6:
@@ -546,7 +555,7 @@ func (f *fleetServer) serveWS(w http.ResponseWriter, r *http.Request) {
 			if c.bot, err = strconv.Atoi(strings.TrimPrefix(hello.Token, "Bot ")); err != nil {
 				return
 			}
-			c.last.Store(time.Now().UnixNano())
+			c.alive(interval, false)
 			if !f.start(c, op.Op == 6) {
 				return
 			}
@@ -778,8 +787,10 @@ func TestFleetServer(t *testing.T) {
 		f.mu.Lock()
 		for i := range f.seqs {
 			if c := f.conns[i]; c != nil {
-				reply.MinBeats = min(reply.MinBeats, c.beats.Load())
-				reply.Missed += c.missed(time.Duration(f.layout.Interval) * time.Millisecond)
+				c.beat.Lock()
+				reply.MinBeats = min(reply.MinBeats, c.beats)
+				reply.Missed += c.missed + c.overdue(time.Duration(f.layout.Interval)*time.Millisecond)
+				c.beat.Unlock()
 				c.mu.Lock()
 				reply.Seqs = append(reply.Seqs, f.seqs[i])
 				c.mu.Unlock()
@@ -790,7 +801,6 @@ func TestFleetServer(t *testing.T) {
 		f.mu.Unlock()
 		reply.Gateway, reply.Identify, reply.Resume = f.gateway.Load(), f.identify.Load(), f.resume.Load()
 		reply.Peak, reply.Beats, reply.Conns = f.peak.Load(), f.beats.Load(), f.live.Load()
-		reply.Missed += f.missed.Load()
 		if err = out.Encode(reply); err != nil {
 			os.Exit(1)
 		}
@@ -1347,52 +1357,51 @@ func TestFleetRecords(t *testing.T) {
 	testFleetSmall(t, "records", fleetLayout{Fixture: "small", Bots: 1000, Channels: 12, Interval: 41250, BigRecord: true})
 }
 
-// TestFleetEvents measures one event type at a time, half zlib and half text,
+// testFleetEvents measures one event type at a time, half zlib and half text,
 // as fast as 100 bots can take them.
-func TestFleetEvents(t *testing.T) {
+func testFleetEvents(t *testing.T, mode string) {
 	const count = 60000
-	for _, mode := range []string{"plain", "handled"} {
-		t.Run(mode, func(t *testing.T) {
-			layout := fleetLayout{Fixture: "small", Bots: 100, Channels: 12, Interval: 41250}
-			c := startFleet(t, layout)
-			r := newFleetReport(t, "events_"+mode)
-			c.add(layout.Bots, false)
-			var received atomic.Int64
-			if mode == "handled" {
-				for _, s := range c.sessions {
-					s.AddHandler(func(*Session, *MessageCreate) { received.Add(1) })
-					s.AddHandler(func(*Session, *PresenceUpdate) { received.Add(1) })
-				}
+	layout := fleetLayout{Fixture: "small", Bots: 100, Channels: 12, Interval: 41250}
+	c := startFleet(t, layout)
+	r := newFleetReport(t, "events_"+mode)
+	c.add(layout.Bots, false)
+	var received atomic.Int64
+	if mode == "handled" {
+		for _, s := range c.sessions {
+			s.AddHandler(func(*Session, *MessageCreate) { received.Add(1) })
+			s.AddHandler(func(*Session, *PresenceUpdate) { received.Add(1) })
+		}
+	}
+	c.open(0)
+	for _, typ := range []string{messageCreateEventType, presenceUpdateEventType, typingStartEventType, voiceStateUpdateEventType, messageReactionAddEventType, messageUpdateEventType, guildMemberUpdateEventType, interactionCreateEventType} {
+		handled := typ == messageCreateEventType || typ == presenceUpdateEventType
+		if mode == "handled" && !handled {
+			continue
+		}
+		// The first batch fills caches and is not reported.
+		for _, n := range []int{count / 10, count} {
+			received.Store(0)
+			runtime.GC()
+			stop := func() {}
+			if n == count {
+				stop = fleetProfile("events_" + mode + "-" + typ)
 			}
-			c.open(0)
-			for _, typ := range []string{messageCreateEventType, presenceUpdateEventType, typingStartEventType, voiceStateUpdateEventType, messageReactionAddEventType, messageUpdateEventType, guildMemberUpdateEventType, interactionCreateEventType} {
-				handled := typ == messageCreateEventType || typ == presenceUpdateEventType
-				if mode == "handled" && !handled {
-					continue
-				}
-				// The first batch fills caches and is not reported.
-				for _, n := range []int{count / 10, count} {
-					received.Store(0)
-					runtime.GC()
-					stop := func() {}
-					if n == count {
-						stop = fleetProfile("events_" + mode + "-" + typ)
-					}
-					from := fleetNow()
-					c.wait(c.command(fleetCommand{Cmd: "events", Type: typ, Count: n}).Seqs)
-					for mode == "handled" && received.Load() < int64(n) {
-						time.Sleep(time.Millisecond)
-					}
-					to := fleetNow()
-					stop()
-					if n == count {
-						r.cost(strings.ToLower(typ), from, to, n)
-					}
-				}
+			from := fleetNow()
+			c.wait(c.command(fleetCommand{Cmd: "events", Type: typ, Count: n}).Seqs)
+			for mode == "handled" && received.Load() < int64(n) {
+				time.Sleep(time.Millisecond)
 			}
-		})
+			to := fleetNow()
+			stop()
+			if n == count {
+				r.cost(strings.ToLower(typ), from, to, n)
+			}
+		}
 	}
 }
+
+func TestFleetEventsPlain(t *testing.T)   { testFleetEvents(t, "plain") }
+func TestFleetEventsHandled(t *testing.T) { testFleetEvents(t, "handled") }
 
 // TestFleetGuild measures one cached guild per State without a connection.
 func TestFleetGuild(t *testing.T) {
