@@ -97,7 +97,9 @@ func (x *stateIndex) set(n *stateNode) {
 		x.used++
 	}
 	if grow {
-		x.table.Store(&slots)
+		// A copy, so that only growing allocates the slice header.
+		published := slots
+		x.table.Store(&published)
 	}
 }
 
@@ -1280,17 +1282,25 @@ func (s *State) setChannelLocked(ch *Channel, gc *guildCache) {
 		s.channelMap = make(map[string]*Channel)
 	}
 	s.channelMap[ch.ID] = ch
-	if gc != nil && gc.id != ch.GuildID {
-		if s.channelOwners == nil {
-			s.channelOwners = make(map[string]*guildCache)
-		}
-		s.channelOwners[ch.ID] = gc
-	} else if s.channelOwners != nil {
-		delete(s.channelOwners, ch.ID)
-	}
+	s.channelOwners = setChannelOwner(s.channelOwners, ch, gc)
 	if s.chanIndex.lookup(ch.ID) != nil {
 		s.chanIndex.set(newChannelNode(ch, gc, s.externalWriteEpoch.Load()))
 	}
+}
+
+// setChannelOwner records gc as the owner of ch when ch does not name that
+// guild itself, and forgets an older owner otherwise. It returns owners, which
+// is allocated on first use.
+func setChannelOwner(owners map[string]*guildCache, ch *Channel, gc *guildCache) map[string]*guildCache {
+	if gc == nil || gc.id == ch.GuildID {
+		delete(owners, ch.ID)
+		return owners
+	}
+	if owners == nil {
+		owners = make(map[string]*guildCache)
+	}
+	owners[ch.ID] = gc
+	return owners
 }
 
 // deleteChannelLocked removes channelID from channelMap and the lookup index.
