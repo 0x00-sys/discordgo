@@ -2819,14 +2819,7 @@ func (s *State) onReady(se *Session, r *Ready) (err error) {
 				channels = make(map[string]*Channel, len(list))
 			}
 			channels[c.ID] = c
-			if gc != nil && gc.id != c.GuildID {
-				if owners == nil {
-					owners = make(map[string]*guildCache)
-				}
-				owners[c.ID] = gc
-			} else {
-				delete(owners, c.ID)
-			}
+			owners = setChannelOwner(owners, c, gc)
 		}
 	}
 	for i, g := range ready.Guilds {
