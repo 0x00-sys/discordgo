@@ -20,21 +20,6 @@ import (
 // Gorilla wants one pool per buffer size; it is only used with the default.
 var websocketWriteBufferPool = &sync.Pool{}
 
-// gatewayReadBufferSize replaces gorilla's 4 KiB default, which every open
-// connection keeps. The buffer only has to hold frame headers: longer payloads
-// are read straight into the caller's buffer, and TLS buffers whole records.
-const gatewayReadBufferSize = 512
-
-// dialGateway is dialWebsocket with the settings of gateway connections, which
-// one process may hold tens of thousands of.
-func dialGateway(ctx context.Context, dialer *websocket.Dialer, endpoint string, header http.Header) (*websocket.Conn, error) {
-	copyDialer := *dialer
-	if copyDialer.ReadBufferSize == 0 {
-		copyDialer.ReadBufferSize = gatewayReadBufferSize
-	}
-	return dialWebsocket(ctx, &copyDialer, endpoint, header)
-}
-
 // dialWebsocket cancels both dialing and the subsequent TLS/HTTP
 // handshake. The pinned websocket dialer uses context for TCP dialing and
 // deadlines, but does not close an established transport on cancellation.

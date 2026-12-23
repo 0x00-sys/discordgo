@@ -221,6 +221,21 @@ func gatewayStartupReadTimeout(dialer *websocket.Dialer) time.Duration {
 	return dialer.HandshakeTimeout
 }
 
+// gatewayReadBufferSize replaces gorilla's 4 KiB default, which every open
+// connection keeps. The buffer only has to hold frame headers: longer payloads
+// are read straight into the caller's buffer, and TLS buffers whole records.
+const gatewayReadBufferSize = 512
+
+// gatewayDialer returns dialer with a small read buffer, unless it sets its own.
+func gatewayDialer(dialer *websocket.Dialer) *websocket.Dialer {
+	if dialer == nil || dialer.ReadBufferSize != 0 {
+		return dialer
+	}
+	small := *dialer
+	small.ReadBufferSize = gatewayReadBufferSize
+	return &small
+}
+
 func writeWebsocketCloseFrame(conn *websocket.Conn, closeCode int) error {
 	return conn.WriteControl(
 		websocket.CloseMessage,
@@ -382,9 +397,9 @@ func (s *Session) open(retryCancel <-chan struct{}) error {
 	s.log(LogInformational, "connecting to gateway %s", gateway)
 	header := http.Header{}
 	header.Add("accept-encoding", "zlib")
-	dialer := s.Dialer
+	dialer := gatewayDialer(s.Dialer)
 	s.Unlock()
-	wsConn, err := dialGateway(ctx, dialer, gateway, header)
+	wsConn, err := dialWebsocket(ctx, dialer, gateway, header)
 	s.Lock()
 	if s.gatewayOpen != gatewayOpen || reconnectCanceled(reconnectCancel) {
 		if wsConn != nil {
