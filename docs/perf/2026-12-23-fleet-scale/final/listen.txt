@@ -1,0 +1,15 @@
+# BenchmarkGatewayListen/small, 500,000 messages per run, runs interleaved. base = cb916f6 production code, final = 66c24db.
+# macOS, with a temporary counter around the socket (reads/op = socket reads per message):
+base  BenchmarkGatewayListen/small-12         	  500000	      2048 ns/op	  77.64 MB/s	         0.2213 reads/op	     472 B/op	      10 allocs/op
+final BenchmarkGatewayListen/small-12         	  500000	      2363 ns/op	  67.30 MB/s	         0.7438 reads/op	      88 B/op	       2 allocs/op
+base  BenchmarkGatewayListen/small-12         	  500000	      1985 ns/op	  80.10 MB/s	         0.2254 reads/op	     472 B/op	      10 allocs/op
+final BenchmarkGatewayListen/small-12         	  500000	      2284 ns/op	  69.62 MB/s	         0.7264 reads/op	      88 B/op	       2 allocs/op
+base  BenchmarkGatewayListen/small-12         	  500000	      1842 ns/op	  86.31 MB/s	         0.1708 reads/op	     472 B/op	      10 allocs/op
+final BenchmarkGatewayListen/small-12         	  500000	      2251 ns/op	  70.64 MB/s	         0.7313 reads/op	      88 B/op	       2 allocs/op
+# Linux (arm64, Docker, no network), unmodified benchmark:
+base  BenchmarkGatewayListen/small-12         	  500000	      1285 ns/op	 123.69 MB/s	     472 B/op	      10 allocs/op
+final BenchmarkGatewayListen/small-12         	  500000	       277.1 ns/op	 573.82 MB/s	      88 B/op	       2 allocs/op
+base  BenchmarkGatewayListen/small-12         	  500000	      1301 ns/op	 122.25 MB/s	     472 B/op	      10 allocs/op
+final BenchmarkGatewayListen/small-12         	  500000	       283.5 ns/op	 560.90 MB/s	      88 B/op	       2 allocs/op
+base  BenchmarkGatewayListen/small-12         	  500000	      1309 ns/op	 121.46 MB/s	     472 B/op	      10 allocs/op
+final BenchmarkGatewayListen/small-12         	  500000	       278.4 ns/op	 571.19 MB/s	      88 B/op	       2 allocs/op
