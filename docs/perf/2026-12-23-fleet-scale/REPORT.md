@@ -39,9 +39,12 @@ Things to know when reading the numbers:
 
 - The suites small, records and wide first open and close one extra bot. That
   keeps the REST connection and the root certificates out of the cost per bot.
-  The fake gateway then forgets its TLS sessions, and the gateway URL changes,
-  so the opens that follow start cold. The solo suite does that before every
-  open. The mixed suite has no such first bot.
+  The fake gateway then forgets its TLS sessions, so the opens that follow
+  start cold. The solo suite does that before every open and looks the gateway
+  URL up again. The mixed suite has no such first bot.
+- The Linux runs keep the real `https://discord.com/api/v10/gateway` address, but
+  the harness connects it to loopback, in a container without a network. On
+  macOS the harness changes `EndpointGateway` instead.
 - A reconnect counts as done when the client has the connection back and has
   processed every replayed event.
 - A dropped bot normally waits longer when its last connection was short. The
