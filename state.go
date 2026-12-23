@@ -388,14 +388,14 @@ func (s *State) guildAdd(guild *Guild, preserveCreateFields bool) error {
 		if guild.Members == nil && s.TrackMembers {
 			guild.Members = g.Members
 			if gc.members == nil && !gc.membersDirty {
-				gc.rebuildMembers(guild.Members)
+				gc.replaceMembers(guild.Members)
 			}
 		} else {
 			gc.ownedSlices &^= sliceOwnedMembers
 			gc.membersBacking = nil
 			gc.membersAppendable = false
 			if s.TrackMembers {
-				gc.rebuildMembers(guild.Members)
+				gc.replaceMembers(guild.Members)
 			} else {
 				gc.members = nil
 				gc.deltaMembers = nil
@@ -416,7 +416,7 @@ func (s *State) guildAdd(guild *Guild, preserveCreateFields bool) error {
 			gc.presencesBacking = nil
 			gc.presencesAppendable = false
 			if s.TrackPresences {
-				gc.rebuildPresences(guild.Presences)
+				gc.replacePresences(guild.Presences)
 			} else {
 				gc.presences = nil
 				gc.presencesDirty = false
