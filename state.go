@@ -834,7 +834,7 @@ func (s *State) Presence(guildID, userID string) (*Presence, error) {
 		return nil, ErrStateNotFound
 	}
 
-	gc.mu.RLock()
+	gc.rLockForLookup(s, &gc.presencesDirty, func() { gc.rebuildPresences(gc.guild.Presences) })
 	defer gc.mu.RUnlock()
 	if gc.removed {
 		return nil, ErrStateNotFound
@@ -3784,7 +3784,7 @@ func (s *State) UserColor(userID, channelID string) int {
 		}
 	}
 
-	gc.mu.RLock()
+	gc.rLockForLookup(s, &gc.membersDirty, func() { gc.rebuildMembers(gc.guild.Members) })
 	defer gc.mu.RUnlock()
 	if gc.removed {
 		return 0

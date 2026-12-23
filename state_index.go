@@ -1624,6 +1624,22 @@ func (gc *guildCache) ensurePresencesIndexLocked() map[string]presenceEntry {
 	return gc.presences
 }
 
+// rLockForLookup takes gc.mu.RLock. A list that waits for its index, which dirty
+// tells, gets it here: index runs with gc.mu.Lock held.
+func (gc *guildCache) rLockForLookup(s *State, dirty *bool, index func()) {
+	gc.mu.RLock()
+	if !*dirty || gc.writeEpoch != s.externalWriteEpoch.Load() {
+		return
+	}
+	gc.mu.RUnlock()
+	gc.mu.Lock()
+	if *dirty && gc.writeEpoch == s.externalWriteEpoch.Load() {
+		index()
+	}
+	gc.mu.Unlock()
+	gc.mu.RLock()
+}
+
 func (gc *guildCache) lookupMemberRLocked(s *State, userID string) (*Member, bool) {
 	if gc.members != nil && !gc.membersDirty && gc.writeEpoch == s.externalWriteEpoch.Load() {
 		if gc.membersReadOnly && gc.deltaMembers != nil {
