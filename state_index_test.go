@@ -835,6 +835,53 @@ func TestStateDuplicateEntryLookupAndRemovalConsistency(t *testing.T) {
 	}
 }
 
+// A short list gets its index on the first lookup, also while others read and
+// change the guild. A result must never come from an index without the change.
+func TestStateFirstLookupBuildsShortIndex(t *testing.T) {
+	for range 50 {
+		state := NewState()
+		guild := &Guild{ID: "g1", Roles: []*Role{{ID: "r1", Color: 7}}, Channels: []*Channel{{ID: "c1", GuildID: "g1"}}}
+		for i := range 20 {
+			user := &User{ID: strconv.Itoa(i)}
+			guild.Members = append(guild.Members, &Member{GuildID: "g1", User: user, Roles: []string{"r1"}})
+			guild.Presences = append(guild.Presences, &Presence{User: user, Status: StatusOnline})
+		}
+		if err := state.GuildAdd(guild); err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		for i := range 4 {
+			wg.Go(func() {
+				id := strconv.Itoa(i)
+				if p, err := state.Presence("g1", id); err != nil || p.User.ID != id {
+					t.Errorf("Presence(%s) = %+v, %v", id, p, err)
+				}
+				if color := state.UserColor(id, "c1"); color != 7 {
+					t.Errorf("UserColor(%s) = %d, want 7", id, color)
+				}
+				id = strconv.Itoa(100 + i)
+				if err := state.MemberAdd(&Member{GuildID: "g1", User: &User{ID: id}, Roles: []string{"r1"}}); err != nil {
+					t.Error(err)
+				}
+				if err := state.PresenceAdd("g1", &Presence{User: &User{ID: id}, Status: StatusIdle}); err != nil {
+					t.Error(err)
+				}
+				if p, err := state.Presence("g1", id); err != nil || p.Status != StatusIdle {
+					t.Errorf("Presence(%s) = %+v, %v after PresenceAdd", id, p, err)
+				}
+				if color := state.UserColor(id, "c1"); color != 7 {
+					t.Errorf("UserColor(%s) = %d after MemberAdd, want 7", id, color)
+				}
+			})
+		}
+		wg.Wait()
+		gc, _ := state.lookupGuildLockFree("g1")
+		if gc.members == nil || gc.membersDirty || gc.presences == nil || gc.presencesDirty {
+			t.Fatal("lookups left a list without an index")
+		}
+	}
+}
+
 func TestStateVoiceStateBeforeUpdateAfterExternalLockMutation(t *testing.T) {
 	state := NewState()
 	session := &Session{StateEnabled: true, State: state}

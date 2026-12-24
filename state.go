@@ -388,14 +388,14 @@ func (s *State) guildAdd(guild *Guild, preserveCreateFields bool) error {
 		if guild.Members == nil && s.TrackMembers {
 			guild.Members = g.Members
 			if gc.members == nil && !gc.membersDirty {
-				gc.rebuildMembers(guild.Members)
+				gc.replaceMembers(guild.Members)
 			}
 		} else {
 			gc.ownedSlices &^= sliceOwnedMembers
 			gc.membersBacking = nil
 			gc.membersAppendable = false
 			if s.TrackMembers {
-				gc.rebuildMembers(guild.Members)
+				gc.replaceMembers(guild.Members)
 			} else {
 				gc.members = nil
 				gc.deltaMembers = nil
@@ -416,7 +416,7 @@ func (s *State) guildAdd(guild *Guild, preserveCreateFields bool) error {
 			gc.presencesBacking = nil
 			gc.presencesAppendable = false
 			if s.TrackPresences {
-				gc.rebuildPresences(guild.Presences)
+				gc.replacePresences(guild.Presences)
 			} else {
 				gc.presences = nil
 				gc.presencesDirty = false
@@ -834,7 +834,7 @@ func (s *State) Presence(guildID, userID string) (*Presence, error) {
 		return nil, ErrStateNotFound
 	}
 
-	gc.mu.RLock()
+	gc.rLockForLookup(s, &gc.presencesDirty, func() { gc.rebuildPresences(gc.guild.Presences) })
 	defer gc.mu.RUnlock()
 	if gc.removed {
 		return nil, ErrStateNotFound
@@ -3784,7 +3784,7 @@ func (s *State) UserColor(userID, channelID string) int {
 		}
 	}
 
-	gc.mu.RLock()
+	gc.rLockForLookup(s, &gc.membersDirty, func() { gc.rebuildMembers(gc.guild.Members) })
 	defer gc.mu.RUnlock()
 	if gc.removed {
 		return 0

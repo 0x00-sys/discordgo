@@ -1394,12 +1394,38 @@ func newGuildCache(guild *Guild, stripe *guildStripe, slot int, trackMembers, tr
 		writeEpoch:      writeEpoch,
 	}
 	if trackMembers {
-		gc.rebuildMembers(guild.Members)
+		gc.replaceMembers(guild.Members)
 	}
 	if trackPresences {
-		gc.rebuildPresences(guild.Presences)
+		gc.replacePresences(guild.Presences)
 	}
 	return gc
+}
+
+// lazyIndexLimit is the longest list that waits for its first lookup or change
+// before it gets an index. Most cached guilds never see one.
+const lazyIndexLimit = 64
+
+// replaceMembers prepares the member index for a guild that now has list.
+func (gc *guildCache) replaceMembers(list []*Member) {
+	if len(list) > lazyIndexLimit || gc.memberView.Load() != nil {
+		gc.rebuildMembers(list)
+		return
+	}
+	gc.members = nil
+	gc.deltaMembers = nil
+	gc.membersReadOnly = false
+	gc.membersDirty = true
+}
+
+// replacePresences prepares the presence index for a guild that now has list.
+func (gc *guildCache) replacePresences(list []*Presence) {
+	if len(list) > lazyIndexLimit {
+		gc.rebuildPresences(list)
+		return
+	}
+	gc.presences = nil
+	gc.presencesDirty = true
 }
 
 func (gc *guildCache) rebuildMembers(list []*Member) {
@@ -1596,6 +1622,22 @@ func (gc *guildCache) ensurePresencesIndexLocked() map[string]presenceEntry {
 		gc.rebuildPresences(gc.guild.Presences)
 	}
 	return gc.presences
+}
+
+// rLockForLookup takes gc.mu.RLock. A list that waits for its index, which dirty
+// tells, gets it here: index runs with gc.mu.Lock held.
+func (gc *guildCache) rLockForLookup(s *State, dirty *bool, index func()) {
+	gc.mu.RLock()
+	if !*dirty || gc.writeEpoch != s.externalWriteEpoch.Load() {
+		return
+	}
+	gc.mu.RUnlock()
+	gc.mu.Lock()
+	if *dirty && gc.writeEpoch == s.externalWriteEpoch.Load() {
+		index()
+	}
+	gc.mu.Unlock()
+	gc.mu.RLock()
 }
 
 func (gc *guildCache) lookupMemberRLocked(s *State, userID string) (*Member, bool) {

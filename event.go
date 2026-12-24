@@ -283,8 +283,8 @@ func setGuildIds(g *Guild) {
 
 // Reuse strings already owned by this GUILD_CREATE before state and handlers
 // see it. A thread's parent can be a regular channel rather than a category.
-func reuseGuildChannelIDs(g *Guild) {
-	if g == nil || len(g.Channels) == 0 {
+func reuseGuildIDs(g *Guild) {
+	if g == nil || (len(g.Channels) == 0 && len(g.Members) == 0) {
 		return
 	}
 	roles := make(map[string]string, len(g.Roles))
@@ -293,6 +293,7 @@ func reuseGuildChannelIDs(g *Guild) {
 			roles[r.ID] = r.ID
 		}
 	}
+	reuseMemberRoleIDs(g.Members, roles)
 	parents := make(map[string]string, len(g.Channels))
 	for _, c := range g.Channels {
 		if c != nil {
@@ -313,6 +314,23 @@ func reuseGuildChannelIDs(g *Guild) {
 						ow.ID = id
 					}
 				}
+			}
+		}
+	}
+}
+
+// reuseMemberRoleIDs makes members with the same role share one copy of its ID.
+// ids holds the known copies and gains the ones it did not have.
+func reuseMemberRoleIDs(members []*Member, ids map[string]string) {
+	for _, m := range members {
+		if m == nil {
+			continue
+		}
+		for i, id := range m.Roles {
+			if known, ok := ids[id]; ok {
+				m.Roles[i] = known
+			} else {
+				ids[id] = id
 			}
 		}
 	}
@@ -363,7 +381,7 @@ func (s *Session) onInterfaceData(i interface{}) error {
 	case *GuildCreate:
 		if t != nil {
 			setGuildIds(t.Guild)
-			reuseGuildChannelIDs(t.Guild)
+			reuseGuildIDs(t.Guild)
 		}
 	case *GuildUpdate:
 		if t != nil {
@@ -376,6 +394,7 @@ func (s *Session) onInterfaceData(i interface{}) error {
 					member.GuildID = t.GuildID
 				}
 			}
+			reuseMemberRoleIDs(t.Members, make(map[string]string))
 		}
 	case *VoiceStateUpdate:
 		if t != nil && t.VoiceState != nil {
