@@ -195,6 +195,9 @@ type Session struct {
 	// How long a connection must stay up before a drop redials at once.
 	// Zero uses defaultGatewayStableAfter; tests set it to avoid long sleeps.
 	gatewayStableAfter time.Duration
+
+	// sends the heartbeats of the current connection
+	heartbeatTimer *time.Timer
 }
 
 // ApplicationIntegrationType dictates where application can be installed and its available interaction contexts.

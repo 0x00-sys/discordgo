@@ -2,10 +2,13 @@ package discordgo
 
 import (
 	"fmt"
+	"math/rand"
+	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type guildSnapshotExpectation struct {
@@ -976,4 +979,246 @@ func TestStateSwapRemoveAndCompactionWithMovedDuplicates(t *testing.T) {
 	if len(g.Threads) != 2 || g.Threads[0].Name != "td-updated" || g.Threads[1].Name != "td2" {
 		t.Fatalf("unexpected Threads after compaction+update: [%+v, %+v]", g.Threads[0], g.Threads[1])
 	}
+}
+
+func TestStateIndexMatchesMap(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	var index stateIndex
+	want := map[string]*stateNode{}
+	for op := 0; op < 50000; op++ {
+		// A small key space makes deletes, reinserts and replacements common.
+		id := strconv.Itoa(rng.Intn(300))
+		if rng.Intn(5) < 2 {
+			index.delete(id)
+			delete(want, id)
+		} else {
+			n := &stateNode{id: id}
+			index.set(n)
+			want[id] = n
+		}
+		id = strconv.Itoa(rng.Intn(300))
+		if got := index.lookup(id); got != want[id] {
+			t.Fatalf("op %d: lookup(%s) = %p, want %p", op, id, got, want[id])
+		}
+		if index.live != len(want) {
+			t.Fatalf("op %d: live = %d, want %d", op, index.live, len(want))
+		}
+	}
+	seen := 0
+	for n := range index.all {
+		if want[n.id] != n {
+			t.Fatalf("all yielded %q, which is not current", n.id)
+		}
+		seen++
+	}
+	if seen != len(want) {
+		t.Fatalf("all yielded %d nodes, want %d", seen, len(want))
+	}
+}
+
+func TestStateIndexEmptyID(t *testing.T) {
+	var index stateIndex
+	index.set(&stateNode{id: "a"})
+	index.delete("a")
+	if n := index.lookup(""); n != nil {
+		t.Fatal("lookup of an empty ID returned the deleted marker")
+	}
+	n := &stateNode{}
+	index.set(n)
+	if index.lookup("") != n {
+		t.Fatal("lookup of a stored empty ID failed")
+	}
+}
+
+// A lookup must never miss a key that stays present, return another key's
+// node, or return a value older than one it could already have seen.
+func TestStateIndexConcurrentLookups(t *testing.T) {
+	var index stateIndex
+	var floor atomic.Int64
+	index.set(&stateNode{id: "kept", everyoneAllow: 0})
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				oldest := floor.Load()
+				n := index.lookup("kept")
+				if n == nil || n.id != "kept" || n.everyoneAllow < oldest {
+					t.Errorf("lookup returned %+v, want at least version %d", n, oldest)
+					return
+				}
+				id := strconv.Itoa(i % 500)
+				if n := index.lookup(id); n != nil && n.id != id {
+					t.Errorf("lookup(%s) returned node %s", id, n.id)
+					return
+				}
+			}
+		}()
+	}
+	for v := int64(1); v < 20000; v++ {
+		index.set(&stateNode{id: "kept", everyoneAllow: v})
+		floor.Store(v)
+		id := strconv.FormatInt(v%500, 10)
+		if v%3 == 0 {
+			index.delete(id)
+		} else {
+			index.set(&stateNode{id: id})
+		}
+	}
+	close(stop)
+	wg.Wait()
+}
+
+func indexTestState(t *testing.T) *State {
+	t.Helper()
+	state := NewState()
+	if err := state.GuildAdd(&Guild{
+		ID:       "g1",
+		Roles:    []*Role{{ID: "g1", Permissions: PermissionViewChannel | PermissionSendMessages}},
+		Members:  []*Member{{GuildID: "g1", User: &User{ID: "u1"}}},
+		Channels: []*Channel{{ID: "with", GuildID: "g1"}, {ID: "without"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return state
+}
+
+func TestStateChannelWithoutGuildID(t *testing.T) {
+	state := indexTestState(t)
+	check := func(state *State, step string) {
+		t.Helper()
+		want := int64(PermissionViewChannel | PermissionSendMessages)
+		got, err := state.UserChannelPermissions("u1", "without")
+		if err != nil || got&want != want {
+			t.Fatalf("%s: permissions = %d, %v, want at least %d", step, got, err, want)
+		}
+	}
+	check(state, "GuildAdd")
+	if err := state.onReady(&Session{StateEnabled: true}, &Ready{Guilds: []*Guild{{
+		ID:       "g1",
+		Roles:    []*Role{{ID: "g1", Permissions: PermissionViewChannel | PermissionSendMessages}},
+		Members:  []*Member{{GuildID: "g1", User: &User{ID: "u1"}}},
+		Channels: []*Channel{{ID: "without"}},
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	check(state, "READY")
+	if _, err := state.Channel("with"); err == nil {
+		t.Fatal("a channel missing from READY is still cached")
+	}
+	if err := state.GuildRemove(&Guild{ID: "g1"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(state.channelMap)+len(state.channelOwners)+state.chanIndex.live+state.guildIndex.live != 0 {
+		t.Fatal("GuildRemove left entries behind")
+	}
+}
+
+func TestStateLookupsWhileLocked(t *testing.T) {
+	state := indexTestState(t)
+	if _, err := state.UserChannelPermissions("u1", "with"); err != nil {
+		t.Fatal(err)
+	}
+	state.Lock()
+	channel, err := state.Channel("with")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := state.Channel("without"); err != nil {
+		t.Fatal(err)
+	}
+	channel.PermissionOverwrites = []*PermissionOverwrite{{ID: "g1", Type: PermissionOverwriteTypeRole, Deny: PermissionSendMessages}}
+	state.Unlock()
+	got, err := state.UserChannelPermissions("u1", "with")
+	if err != nil || got&PermissionSendMessages != 0 {
+		t.Fatalf("permissions after State.Lock = %d, %v, want no PermissionSendMessages", got, err)
+	}
+}
+
+// A caller of State.Lock may write any channel field, so the first lookup of a
+// channel must not read them meanwhile. The race detector checks that.
+func TestStateFirstChannelLookupDuringExternalWrites(t *testing.T) {
+	state := indexTestState(t)
+	channel := state.channelMap["with"]
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for state.externalWriteEpoch.Load() == 0 {
+			runtime.Gosched()
+		}
+		for i := 0; i < 1000; i++ {
+			if got, err := state.Channel("with"); err != nil || got != channel {
+				t.Errorf("Channel = %p, %v, want %p", got, err, channel)
+				return
+			}
+		}
+		// This one waits for State.Unlock.
+		if _, err := state.UserChannelPermissions("u1", "with"); err != nil {
+			t.Error(err)
+		}
+	}()
+	state.Lock()
+	for i := 0; i < 1000; i++ {
+		channel.GuildID = "elsewhere"
+		runtime.Gosched()
+	}
+	time.Sleep(20 * time.Millisecond)
+	channel.GuildID = "g1"
+	state.Unlock()
+	<-done
+}
+
+// A permission check during READY sees the channel and the guild from before,
+// or both from after.
+func TestStateReadyKeepsChannelsWithTheirGuild(t *testing.T) {
+	const before, after, overwrite = PermissionViewChannel | PermissionAddReactions, PermissionViewChannel | PermissionCreateInstantInvite, PermissionManageChannels
+	ready := func(perms int64, overwrites ...*PermissionOverwrite) *Ready {
+		return &Ready{Guilds: []*Guild{{
+			ID:       "g1",
+			Roles:    []*Role{{ID: "g1", Permissions: perms}},
+			Members:  []*Member{{GuildID: "g1", User: &User{ID: "u1"}}},
+			Channels: []*Channel{{ID: "c1", GuildID: "g1", PermissionOverwrites: overwrites}},
+		}}}
+	}
+	state, session := NewState(), &Session{StateEnabled: true}
+	stop := make(chan struct{})
+	var readers sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				got, err := state.UserChannelPermissions("u1", "c1")
+				if err != nil {
+					continue // The guild was just replaced.
+				}
+				if got &= before | after | overwrite; got != before|overwrite && got != after {
+					t.Errorf("permissions = %d mix two READY events", got)
+					return
+				}
+			}
+		}()
+	}
+	for i := 0; i < 3000 && !t.Failed(); i++ {
+		for _, r := range []*Ready{ready(before, &PermissionOverwrite{ID: "g1", Allow: overwrite}), ready(after)} {
+			if err := state.onReady(session, r); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	close(stop)
+	readers.Wait()
 }

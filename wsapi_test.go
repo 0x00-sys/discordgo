@@ -1956,6 +1956,73 @@ func TestHeartbeatDoesNotReconnectAfterListeningClosed(t *testing.T) {
 	}
 }
 
+// heartbeat sends heartbeats from the calling goroutine until they end. Open
+// sends the same ones from a timer.
+func (s *Session) heartbeat(wsConn *websocket.Conn, listening <-chan interface{}, interval time.Duration) {
+	interval *= time.Millisecond
+	wait := time.NewTimer(initialHeartbeatDelay(interval))
+	defer wait.Stop()
+	for {
+		select {
+		case <-wait.C:
+		case <-listening:
+			return
+		}
+		if !s.sendHeartbeat(wsConn, listening) {
+			return
+		}
+		wait.Reset(interval)
+	}
+}
+
+// listen handles messages on the calling goroutine until the connection ends.
+func (s *Session) listen(wsConn *websocket.Conn, listening <-chan interface{}) {
+	for s.listenUntilRenewal(wsConn, listening) {
+	}
+}
+
+// Large messages and heartbeat ACKs move the listener to a new goroutine. Every
+// event must still arrive once, in order.
+func TestListenerRenewalKeepsEventOrder(t *testing.T) {
+	conn, peer := newGatewayTestConnection(t)
+	session := &Session{SyncEvents: true, sequence: new(int64), wsConn: conn, listening: make(chan interface{})}
+	const events = 400
+	got := make(chan int64, events)
+	session.AddHandler(func(_ *Session, e *Event) { got <- e.Sequence })
+	session.startListener(conn, session.listening)
+
+	go func() {
+		pad := strings.Repeat("x", largeGatewayMessage)
+		for i := 1; i <= events; i++ {
+			text := ""
+			if i%7 == 0 {
+				text = pad
+			}
+			if err := peer.WriteMessage(websocket.TextMessage, fmt.Appendf(nil, `{"op":0,"s":%d,"t":"TEST","d":{"pad":%q}}`, i, text)); err != nil {
+				return
+			}
+			if i%5 == 0 {
+				if err := peer.WriteMessage(websocket.TextMessage, []byte(`{"op":11}`)); err != nil {
+					return
+				}
+			}
+		}
+	}()
+	for want := int64(1); want <= events; want++ {
+		select {
+		case seq := <-got:
+			if seq != want {
+				t.Fatalf("got event %d, want %d", seq, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("event %d did not arrive", want)
+		}
+	}
+	if err := session.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestListenDoesNotCloseReplacementConnection(t *testing.T) {
 	oldConn, oldPeer := newGatewayTestConnection(t)
 	newConn, _ := newGatewayTestConnection(t)
@@ -3004,6 +3071,83 @@ func TestHeartbeatWaitsForInitialJitter(t *testing.T) {
 	case <-heartbeatRead:
 	case <-time.After(time.Second):
 		t.Fatal("heartbeat was not written after initial jitter")
+	}
+}
+
+func TestHeartbeatTimerRepeatsUntilClosed(t *testing.T) {
+	oldJitter := gatewayHeartbeatInitialJitter.Swap(func(time.Duration) time.Duration { return 0 })
+	defer gatewayHeartbeatInitialJitter.Store(oldJitter)
+
+	conn, peer := newGatewayTestConnection(t)
+	session := &Session{sequence: new(int64), wsConn: conn, listening: make(chan interface{})}
+	beats := make(chan struct{}, 64)
+	go func() {
+		for {
+			if _, _, err := peer.ReadMessage(); err != nil {
+				return
+			}
+			session.Lock()
+			session.lastHeartbeatAck = time.Now()
+			session.Unlock()
+			beats <- struct{}{}
+		}
+	}()
+
+	session.Lock()
+	session.startHeartbeatLocked(conn, session.listening, 20*time.Millisecond)
+	session.Unlock()
+	start := time.Now()
+	for i := 0; i < 5; i++ {
+		select {
+		case <-beats:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("heartbeat %d was not sent", i+1)
+		}
+	}
+	// The first beat is immediate, so five beats span four intervals.
+	if elapsed := time.Since(start); elapsed < 60*time.Millisecond {
+		t.Fatalf("five heartbeats took %v, want about 80ms", elapsed)
+	}
+
+	session.Lock()
+	timer := session.heartbeatTimer
+	session.wsConn = nil
+	session.stopListeningLocked()
+	session.Unlock()
+	if session.heartbeatTimer != nil {
+		t.Fatal("closing kept the heartbeat timer")
+	}
+	// A beat that was already running must not arm the timer again.
+	time.Sleep(60 * time.Millisecond)
+	if timer.Stop() {
+		t.Fatal("heartbeat timer still armed after closing")
+	}
+}
+
+// A heartbeat that runs late, after a pause of the process, must not be followed
+// by the next one before Discord can acknowledge it.
+func TestLateHeartbeatGetsFullAckInterval(t *testing.T) {
+	oldJitter := gatewayHeartbeatInitialJitter.Swap(func(time.Duration) time.Duration { return 0 })
+	defer gatewayHeartbeatInitialJitter.Store(oldJitter)
+
+	const interval = 60 * time.Millisecond
+	conn, peer := newGatewayTestConnection(t)
+	session := &Session{sequence: new(int64), wsConn: conn, listening: make(chan interface{})}
+	beat, closed := make(chan time.Time, 1), make(chan time.Time, 1)
+	go func() {
+		if _, _, err := peer.ReadMessage(); err == nil {
+			beat <- time.Now()
+		}
+		_, _, _ = peer.ReadMessage() // never acknowledged
+		closed <- time.Now()
+	}()
+
+	session.Lock()
+	session.startHeartbeatLocked(conn, session.listening, interval)
+	time.Sleep(3 * interval) // the timer fires, but cannot run on
+	session.Unlock()
+	if waited := (<-closed).Sub(<-beat); waited < interval/2 {
+		t.Fatalf("connection closed %v after a late heartbeat, want about %v", waited, interval)
 	}
 }
 
@@ -6428,7 +6572,7 @@ func TestCanceledGatewayReconnectPreservesNewVoice(t *testing.T) {
 		case "called":
 			pc, _, _, _ := runtime.Caller(3)
 			name := runtime.FuncForPC(pc).Name()
-			if strings.HasSuffix(name, ".(*Session).heartbeat") || strings.HasSuffix(name, ".(*Session).listen") {
+			if strings.HasSuffix(name, ".(*Session).startHeartbeatLocked") || strings.HasSuffix(name, ".(*Session).startListener") {
 				workersStarted <- struct{}{}
 			}
 		case "successfully reconnected to gateway":

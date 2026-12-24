@@ -1,7 +1,7 @@
 package discordgo
 
 import (
-	"maps"
+	"hash/maphash"
 	"math/bits"
 	"sync"
 	"sync/atomic"
@@ -17,11 +17,152 @@ func stateStripeIndex(id string) int {
 	return int((uint32(id[n-1])*31 + uint32(id[n>>1])*17 + uint32(id[0]) + uint32(n)) & (stateStripeCount - 1))
 }
 
+// guildStripe exists only for stripes that have held a guild.
 type guildStripe struct {
 	mu          sync.RWMutex
-	guilds      map[string]*guildCache
 	dirtyGuilds []*guildCache // guarded by mu.Lock(); flushed on State.RLock/Lock
+	guildCount  int           // guarded by State.RWMutex
 	_           [8]byte       // pad to 64-byte cache line
+}
+
+// stateNode is one immutable stateIndex entry. Guild entries use only id and gc.
+type stateNode struct {
+	id            string
+	ch            *Channel
+	gc            *guildCache
+	everyoneDeny  int64
+	everyoneAllow int64
+	epoch         uint64 // externalWriteEpoch the permission fields were read at
+	chanType      int32
+	simplePerm    bool // true when !IsThread, !obfuscated, and overwrites are at most one @everyone
+}
+
+// stateIndex maps IDs to nodes. Lookups take no lock. Writers must be
+// serialized by the caller. Slots hold immutable nodes, so a lookup that
+// overlaps a write sees the old node or the new one, never a mix.
+type stateIndex struct {
+	table atomic.Pointer[[]atomic.Pointer[stateNode]] // length is a power of two
+	live  int
+	used  int // live nodes plus deleted markers
+}
+
+var (
+	stateHashSeed    = maphash.MakeSeed()
+	deletedStateNode stateNode // keeps probe chains intact after a delete
+)
+
+func (x *stateIndex) lookup(id string) *stateNode {
+	p := x.table.Load()
+	if p == nil {
+		return nil
+	}
+	slots := *p
+	// At least one slot is always empty, which ends the probe.
+	for i := maphash.String(stateHashSeed, id); ; i++ {
+		n := slots[i&uint64(len(slots)-1)].Load()
+		if n == nil {
+			return nil
+		}
+		if n.id == id && n != &deletedStateNode {
+			return n
+		}
+	}
+}
+
+func (x *stateIndex) set(n *stateNode) {
+	var slots []atomic.Pointer[stateNode]
+	if p := x.table.Load(); p != nil {
+		slots = *p
+	}
+	grow := (x.used+1)*4 > len(slots)*3
+	if grow {
+		size := 4
+		for size < (x.live+1)*2 {
+			size *= 2
+		}
+		grown := make([]atomic.Pointer[stateNode], size)
+		for i := range slots {
+			if old := slots[i].Load(); old != nil && old != &deletedStateNode {
+				insertStateNode(grown, old)
+			}
+		}
+		x.used = x.live
+		slots = grown
+	}
+	added, usedEmpty := insertStateNode(slots, n)
+	if added {
+		x.live++
+	}
+	if usedEmpty {
+		x.used++
+	}
+	if grow {
+		// A copy, so that only growing allocates the slice header.
+		published := slots
+		x.table.Store(&published)
+	}
+}
+
+func insertStateNode(slots []atomic.Pointer[stateNode], n *stateNode) (added, usedEmpty bool) {
+	var free *atomic.Pointer[stateNode]
+	for i := maphash.String(stateHashSeed, n.id); ; i++ {
+		slot := &slots[i&uint64(len(slots)-1)]
+		switch old := slot.Load(); {
+		case old == nil:
+			if free != nil {
+				free.Store(n)
+				return true, false
+			}
+			slot.Store(n)
+			return true, true
+		case old == &deletedStateNode:
+			if free == nil {
+				free = slot
+			}
+		case old.id == n.id:
+			slot.Store(n)
+			return false, false
+		}
+	}
+}
+
+func (x *stateIndex) delete(id string) {
+	p := x.table.Load()
+	if p == nil {
+		return
+	}
+	slots := *p
+	for i := maphash.String(stateHashSeed, id); ; i++ {
+		slot := &slots[i&uint64(len(slots)-1)]
+		n := slot.Load()
+		if n == nil {
+			return
+		}
+		if n.id == id && n != &deletedStateNode {
+			slot.Store(&deletedStateNode)
+			x.live--
+			return
+		}
+	}
+}
+
+// replace swaps in the contents of y in one step.
+func (x *stateIndex) replace(y *stateIndex) {
+	x.live, x.used = y.live, y.used
+	x.table.Store(y.table.Load())
+}
+
+// all calls yield for every node. Requires the writer's lock.
+func (x *stateIndex) all(yield func(*stateNode) bool) {
+	p := x.table.Load()
+	if p == nil {
+		return
+	}
+	for i := range *p {
+		if n := (*p)[i].Load(); n != nil && n != &deletedStateNode && !yield(n) {
+			return
+		}
+	}
 }
 
 type memberPatch struct {
@@ -127,19 +268,10 @@ func (vs *guildViewState) materialize(gc *guildCache) *Guild {
 	return g
 }
 
-type chanEntry struct {
-	ch            *Channel
-	gc            *guildCache
-	everyoneDeny  int64
-	everyoneAllow int64
-	chanType      int32
-	simplePerm    bool // true when !IsThread, !obfuscated, and overwrites are at most one @everyone
-}
-
-func makeChanEntry(ch *Channel, gc *guildCache) chanEntry {
-	e := chanEntry{ch: ch, gc: gc}
-	if ch == nil || ch.IsThread() || ch.Flags&ChannelFlagObfuscated != 0 || ch.GuildID == "" {
-		return e
+func newChannelNode(ch *Channel, gc *guildCache, epoch uint64) *stateNode {
+	n := &stateNode{id: ch.ID, ch: ch, gc: gc, epoch: epoch}
+	if ch.IsThread() || ch.Flags&ChannelFlagObfuscated != 0 || ch.GuildID == "" {
+		return n
 	}
 	var hasEveryone bool
 	var deny, allow int64
@@ -153,27 +285,14 @@ func makeChanEntry(ch *Channel, gc *guildCache) chanEntry {
 			allow = ow.Allow
 			continue
 		}
-		return e
+		return n
 	}
-	e.everyoneDeny = deny
-	e.everyoneAllow = allow
-	e.chanType = int32(ch.Type)
-	e.simplePerm = true
-	return e
+	n.everyoneDeny = deny
+	n.everyoneAllow = allow
+	n.chanType = int32(ch.Type)
+	n.simplePerm = true
+	return n
 }
-
-type chanStripe struct {
-	mu             sync.Mutex // leaf lock guarding cells and lazy snap publication
-	cells          map[string]chanEntry
-	snap           atomic.Pointer[map[string]chanEntry]
-	metaWriteEpoch uint64
-	_              [24]byte // pad to 64-byte cache line
-}
-
-var (
-	emptyGuildMap = map[string]*guildCache{}
-	emptyChanMap  = map[string]chanEntry{}
-)
 
 type rolePermEntry struct {
 	id    string
@@ -582,6 +701,7 @@ type guildCache struct {
 	_                [16]byte
 
 	guild                *Guild
+	id                   string // immutable, unlike guild
 	stripe               *guildStripe
 	guildSlot            int    // hint for this guild's index in State.Guilds
 	slotEpoch            uint64 // externalWriteEpoch at which guildSlot ownership was last verified
@@ -731,126 +851,30 @@ func (s *State) TryRLock() bool {
 // inspection or direct mutation of exported State fields.
 func (s *State) Lock() {
 	s.RWMutex.Lock()
-	// Advance externalWriteEpoch to odd so concurrent lock-free channel
-	// rebuilds know an external write is in progress, then fence any active
-	// channel stripes before returning to the caller.
+	// An odd externalWriteEpoch tells channel lookups that the caller may be
+	// changing channel fields.
 	s.externalWriteEpoch.Add(1)
 	s.extLockedGuilds = s.extLockedGuilds[:0]
 	for m := s.activeStripes; m != 0; m &= m - 1 {
-		st := &s.stripes[bits.TrailingZeros64(m)]
-		st.mu.Lock()
-		for i := range st.dirtyGuilds {
-			st.dirtyGuilds[i] = nil
-		}
-		st.dirtyGuilds = st.dirtyGuilds[:0]
-		for _, gc := range st.guilds {
-			gc.mu.Lock()
-			gc.inDirtyList = false
-			old := gc.guild
-			if len(gc.pendingMembers) > 0 || len(gc.pendingPresences) > 0 {
-				gc.materializePendingIntoNewGuildLocked()
-			}
-			if !gc.guildSlotSynced {
-				s.replaceGuildAtSlot(gc, old, gc.guild)
-			}
-			if gc.published.Load() != nil {
-				gc.published.Store(nil)
-			}
-			if gc.guildView.Load() != nil {
-				gc.guildView.Store(nil)
-			}
-			if gc.permSnap.Load() != nil {
-				gc.permSnap.Store(nil)
-			}
-			if gc.permView.Load() != nil {
-				gc.permView.Store(nil)
-			}
-			if gc.memberView.Load() != nil {
-				gc.memberView.Store(nil)
-			}
-			s.extLockedGuilds = append(s.extLockedGuilds, gc)
-		}
+		s.stripes[bits.TrailingZeros64(m)].mu.Lock()
 	}
-	s.dirtyGuildCount.Store(0)
-	s.fenceChanStripesLocked()
+	for n := range s.guildIndex.all {
+		n.gc.mu.Lock()
+		s.extLockedGuilds = append(s.extLockedGuilds, n.gc)
+	}
+	s.exposeLockedGuilds()
+	// Wait for a channel lookup that is still reading channel fields.
+	s.chanMu.Lock()
+	s.chanMu.Unlock() //nolint:staticcheck // empty on purpose, later lookups see the odd epoch
 	s.externalEpoch.Add(1)
 }
 
-// Unlock releases an exclusive write lock acquired via State.Lock or State.TryLock.
-func (s *State) Unlock() {
-	s.syncCachedUserIDLocked()
-	if s.publishedChanStripes.Load() != 0 {
-		for m := s.publishedChanStripes.Swap(0); m != 0; m &= m - 1 {
-			s.chanStripes[bits.TrailingZeros64(m)].snap.Store(nil)
-		}
-	}
-	// Advance externalWriteEpoch back to even now that external mutations are done.
-	s.externalWriteEpoch.Add(1)
-	for i := len(s.extLockedGuilds) - 1; i >= 0; i-- {
-		s.extLockedGuilds[i].observedInLock = false
-		s.extLockedGuilds[i].mu.Unlock()
-		s.extLockedGuilds[i] = nil
-	}
-	s.extLockedGuilds = s.extLockedGuilds[:0]
-	for m := s.activeStripes; m != 0; {
-		i := 63 - bits.LeadingZeros64(m)
-		m &^= uint64(1) << i
-		s.stripes[i].mu.Unlock()
-	}
-	s.RWMutex.Unlock()
-}
-
-// TryLock tries to acquire an exclusive write lock on State and records
-// potential external inspection or direct mutation if acquired.
-func (s *State) TryLock() bool {
-	if !s.RWMutex.TryLock() {
-		return false
-	}
-	var acqGuild uint64
-	s.extLockedGuilds = s.extLockedGuilds[:0]
+// exposeLockedGuilds flushes deferred changes into State.Guilds and drops every
+// published snapshot, because the caller of State.Lock may change any field.
+func (s *State) exposeLockedGuilds() {
 	for m := s.activeStripes; m != 0; m &= m - 1 {
-		i := bits.TrailingZeros64(m)
-		st := &s.stripes[i]
-		if !st.mu.TryLock() {
-			s.rollbackTryLock(acqGuild)
-			return false
-		}
-		acqGuild |= uint64(1) << i
-		for _, gc := range st.guilds {
-			if !gc.mu.TryLock() {
-				s.rollbackTryLock(acqGuild)
-				return false
-			}
-			s.extLockedGuilds = append(s.extLockedGuilds, gc)
-		}
-	}
-	var acqChan uint64
-	for m := s.activeChanStripes; m != 0; m &= m - 1 {
-		i := bits.TrailingZeros64(m)
-		if !s.chanStripes[i].mu.TryLock() {
-			for a := acqChan; a != 0; {
-				j := 63 - bits.LeadingZeros64(a)
-				a &^= uint64(1) << j
-				s.chanStripes[j].mu.Unlock()
-			}
-			s.rollbackTryLock(acqGuild)
-			return false
-		}
-		acqChan |= uint64(1) << i
-	}
-	s.externalWriteEpoch.Add(1)
-	s.publishedChanStripes.Store(0)
-	for a := acqChan; a != 0; {
-		j := 63 - bits.LeadingZeros64(a)
-		a &^= uint64(1) << j
-		s.chanStripes[j].snap.Store(nil)
-		s.chanStripes[j].mu.Unlock()
-	}
-	for m := s.activeStripes; m != 0; m &= m - 1 {
-		st := &s.stripes[bits.TrailingZeros64(m)]
-		for i := range st.dirtyGuilds {
-			st.dirtyGuilds[i] = nil
-		}
+		st := s.stripes[bits.TrailingZeros64(m)]
+		clear(st.dirtyGuilds)
 		st.dirtyGuilds = st.dirtyGuilds[:0]
 	}
 	for _, gc := range s.extLockedGuilds {
@@ -879,18 +903,59 @@ func (s *State) TryLock() bool {
 		}
 	}
 	s.dirtyGuildCount.Store(0)
-	s.externalEpoch.Add(1)
-	return true
 }
 
-func (s *State) fenceChanStripesLocked() {
-	s.publishedChanStripes.Store(0)
-	for m := s.activeChanStripes; m != 0; m &= m - 1 {
-		cs := &s.chanStripes[bits.TrailingZeros64(m)]
-		cs.mu.Lock()
-		cs.snap.Store(nil)
-		cs.mu.Unlock()
+// Unlock releases an exclusive write lock acquired via State.Lock or State.TryLock.
+func (s *State) Unlock() {
+	s.syncCachedUserIDLocked()
+	// Back to even. Channel nodes built before this epoch are now stale.
+	s.externalWriteEpoch.Add(1)
+	for i := len(s.extLockedGuilds) - 1; i >= 0; i-- {
+		s.extLockedGuilds[i].observedInLock = false
+		s.extLockedGuilds[i].mu.Unlock()
+		s.extLockedGuilds[i] = nil
 	}
+	s.extLockedGuilds = s.extLockedGuilds[:0]
+	for m := s.activeStripes; m != 0; {
+		i := 63 - bits.LeadingZeros64(m)
+		m &^= uint64(1) << i
+		s.stripes[i].mu.Unlock()
+	}
+	s.RWMutex.Unlock()
+}
+
+// TryLock tries to acquire an exclusive write lock on State and records
+// potential external inspection or direct mutation if acquired.
+func (s *State) TryLock() bool {
+	if !s.RWMutex.TryLock() {
+		return false
+	}
+	var acqGuild uint64
+	s.extLockedGuilds = s.extLockedGuilds[:0]
+	for m := s.activeStripes; m != 0; m &= m - 1 {
+		i := bits.TrailingZeros64(m)
+		if !s.stripes[i].mu.TryLock() {
+			s.rollbackTryLock(acqGuild)
+			return false
+		}
+		acqGuild |= uint64(1) << i
+	}
+	for n := range s.guildIndex.all {
+		if !n.gc.mu.TryLock() {
+			s.rollbackTryLock(acqGuild)
+			return false
+		}
+		s.extLockedGuilds = append(s.extLockedGuilds, n.gc)
+	}
+	if !s.chanMu.TryLock() {
+		s.rollbackTryLock(acqGuild)
+		return false
+	}
+	s.externalWriteEpoch.Add(1)
+	s.chanMu.Unlock()
+	s.exposeLockedGuilds()
+	s.externalEpoch.Add(1)
+	return true
 }
 
 func (s *State) syncCachedUserIDLocked() {
@@ -900,7 +965,7 @@ func (s *State) syncCachedUserIDLocked() {
 
 func (s *State) flushDirtyGuildsUnderFullLock() {
 	for m := s.activeStripes; m != 0; m &= m - 1 {
-		st := &s.stripes[bits.TrailingZeros64(m)]
+		st := s.stripes[bits.TrailingZeros64(m)]
 		st.mu.Lock()
 		if len(st.dirtyGuilds) > 0 {
 			for i, gc := range st.dirtyGuilds {
@@ -927,7 +992,7 @@ func (s *State) flushDirtyGuildsUnderFullLock() {
 
 func (s *State) tryFlushDirtyGuildsUnderFullLock() bool {
 	for m := s.activeStripes; m != 0; m &= m - 1 {
-		st := &s.stripes[bits.TrailingZeros64(m)]
+		st := s.stripes[bits.TrailingZeros64(m)]
 		if !st.mu.TryLock() {
 			return false
 		}
@@ -999,66 +1064,55 @@ func (gc *guildCache) guildSlotValid(s *State) bool {
 }
 
 func (s *State) lookupGuildLockFree(guildID string) (*guildCache, bool) {
-	if m := s.guildsSnap.Load(); m != nil {
-		gc, ok := (*m)[guildID]
-		return gc, ok
+	if n := s.guildIndex.lookup(guildID); n != nil {
+		return n.gc, true
 	}
-	return s.lookupGuildSlow(guildID)
+	return nil, false
 }
 
-func (s *State) lookupGuildSlow(guildID string) (*guildCache, bool) {
-	s.guildsSnapMu.Lock()
-	if m := s.guildsSnap.Load(); m != nil {
-		s.guildsSnapMu.Unlock()
-		gc, ok := (*m)[guildID]
-		return gc, ok
-	}
-	if len(s.allGuilds) == 0 {
-		s.guildsSnap.Store(&emptyGuildMap)
-		s.guildsSnapMu.Unlock()
-		return nil, false
-	}
-	snap := maps.Clone(s.allGuilds)
-	s.guildsSnap.Store(&snap)
-	s.guildsSnapMu.Unlock()
-	gc, ok := snap[guildID]
-	return gc, ok
+// addGuildLocked indexes gc. Requires s.RWMutex.Lock().
+func (s *State) addGuildLocked(gc *guildCache) {
+	gc.stripe.guildCount++
+	s.activeStripes |= uint64(1) << stateStripeIndex(gc.id)
+	s.guildIndex.set(&stateNode{id: gc.id, gc: gc})
 }
 
-func (s *State) setAllGuildLocked(guildID string, gc *guildCache) {
-	s.guildsSnapMu.Lock()
-	if s.allGuilds == nil {
-		s.allGuilds = make(map[string]*guildCache)
+// removeGuildLocked drops gc from the index. Requires s.RWMutex.Lock().
+func (s *State) removeGuildLocked(gc *guildCache) {
+	gc.stripe.guildCount--
+	if gc.stripe.guildCount == 0 {
+		s.activeStripes &^= uint64(1) << stateStripeIndex(gc.id)
 	}
-	s.allGuilds[guildID] = gc
-	if s.guildsSnap.Load() != nil {
-		s.guildsSnap.Store(nil)
-	}
-	s.guildsSnapMu.Unlock()
+	s.guildIndex.delete(gc.id)
 }
 
-func (s *State) deleteAllGuildLocked(guildID string) {
-	s.guildsSnapMu.Lock()
-	delete(s.allGuilds, guildID)
-	if s.guildsSnap.Load() != nil {
-		s.guildsSnap.Store(nil)
+// guildStripeLocked returns the stripe for guildID, creating it on first use.
+// Requires s.RWMutex.Lock().
+func (s *State) guildStripeLocked(guildID string) *guildStripe {
+	idx := stateStripeIndex(guildID)
+	if idx >= len(s.stripes) {
+		grown := make([]*guildStripe, idx+1)
+		copy(grown, s.stripes)
+		s.stripes = grown
 	}
-	s.guildsSnapMu.Unlock()
+	if s.stripes[idx] == nil {
+		s.stripes[idx] = new(guildStripe)
+	}
+	return s.stripes[idx]
 }
 
 // lockGuildWrite acquires Level 1 (s.RWMutex.RLock) + Level 2 (stripe.mu.Lock)
 // + Level 3 (gc.mu.Lock) for guildID. If the guild's slot in State.Guilds was
 // externally reordered or removed, it upgrades to s.RWMutex.Lock() before returning.
 func (s *State) lockGuildWrite(guildID string) (gc *guildCache, st *guildStripe, fullLock bool, ok bool) {
-	st = &s.stripes[stateStripeIndex(guildID)]
 	s.RWMutex.RLock()
-	st.mu.Lock()
-	gc, ok = st.guilds[guildID]
+	gc, ok = s.lookupGuildLockFree(guildID)
 	if !ok {
-		st.mu.Unlock()
 		s.RWMutex.RUnlock()
 		return nil, nil, false, false
 	}
+	st = gc.stripe
+	st.mu.Lock()
 	gc.mu.Lock()
 	if gc.slotEpoch == s.externalWriteEpoch.Load() && gc.guildSlotValid(s) {
 		return gc, st, false, true
@@ -1067,13 +1121,13 @@ func (s *State) lockGuildWrite(guildID string) (gc *guildCache, st *guildStripe,
 	st.mu.Unlock()
 	s.RWMutex.RUnlock()
 	s.RWMutex.Lock()
-	st.mu.Lock()
-	gc, ok = st.guilds[guildID]
+	gc, ok = s.lookupGuildLockFree(guildID)
 	if !ok {
-		st.mu.Unlock()
 		s.RWMutex.Unlock()
 		return nil, nil, false, false
 	}
+	st = gc.stripe
+	st.mu.Lock()
 	gc.mu.Lock()
 	if !gc.guildSlotValid(s) {
 		for i, g := range s.Guilds {
@@ -1219,102 +1273,99 @@ func (s *State) unlockGuildWrite(gc *guildCache, st *guildStripe, fullLock bool)
 	}
 }
 
-// setChannelLocked stores ch in channelMap and its lock-free channel stripe.
-// Requires s.RWMutex.Lock().
+// setChannelLocked stores ch in channelMap and refreshes its lookup node, if a
+// reader has asked for the channel before. Requires s.RWMutex.Lock().
 func (s *State) setChannelLocked(ch *Channel, gc *guildCache) {
+	s.chanMu.Lock()
+	defer s.chanMu.Unlock()
 	if s.channelMap == nil {
 		s.channelMap = make(map[string]*Channel)
 	}
 	s.channelMap[ch.ID] = ch
-	idx := stateStripeIndex(ch.ID)
-	cs := &s.chanStripes[idx]
-	cs.mu.Lock()
-	if cs.cells == nil {
-		cs.cells = make(map[string]chanEntry)
+	s.channelOwners = setChannelOwner(s.channelOwners, ch, gc)
+	if s.chanIndex.lookup(ch.ID) != nil {
+		s.chanIndex.set(newChannelNode(ch, gc, s.externalWriteEpoch.Load()))
 	}
-	cs.cells[ch.ID] = makeChanEntry(ch, gc)
-	if cs.snap.Load() != nil {
-		cs.snap.Store(nil)
-	}
-	cs.mu.Unlock()
-	s.activeChanStripes |= uint64(1) << idx
 }
 
-// deleteChannelLocked removes channelID from channelMap and its channel stripe.
+// setChannelOwner records gc as the owner of ch when ch does not name that
+// guild itself, and forgets an older owner otherwise. It returns owners, which
+// is allocated on first use.
+func setChannelOwner(owners map[string]*guildCache, ch *Channel, gc *guildCache) map[string]*guildCache {
+	if gc == nil || gc.id == ch.GuildID {
+		delete(owners, ch.ID)
+		return owners
+	}
+	if owners == nil {
+		owners = make(map[string]*guildCache)
+	}
+	owners[ch.ID] = gc
+	return owners
+}
+
+// deleteChannelLocked removes channelID from channelMap and the lookup index.
 // Requires s.RWMutex.Lock().
 func (s *State) deleteChannelLocked(channelID string) {
+	s.chanMu.Lock()
 	delete(s.channelMap, channelID)
-	idx := stateStripeIndex(channelID)
-	cs := &s.chanStripes[idx]
-	cs.mu.Lock()
-	if _, ok := cs.cells[channelID]; ok {
-		delete(cs.cells, channelID)
-		if cs.snap.Load() != nil {
-			cs.snap.Store(nil)
-		}
-		if len(cs.cells) == 0 {
-			s.activeChanStripes &^= uint64(1) << idx
-		}
-	}
-	cs.mu.Unlock()
+	delete(s.channelOwners, channelID)
+	s.chanIndex.delete(channelID)
+	s.chanMu.Unlock()
 }
 
-func (cs *chanStripe) lookupSlow(s *State, idx int, channelID string) (chanEntry, bool) {
-	cs.mu.Lock()
-	if m := cs.snap.Load(); m != nil {
-		cs.mu.Unlock()
-		e, ok := (*m)[channelID]
-		return e, ok
-	}
-	writeEpoch := s.externalWriteEpoch.Load()
-	if writeEpoch&1 != 0 {
-		// External State.Lock() is currently in progress: do not read
-		// potentially mutated channel fields or publish a cached snapshot.
-		e, ok := cs.cells[channelID]
-		cs.mu.Unlock()
-		if !ok {
-			return chanEntry{}, false
+// lookupChannelNode returns the node of a channel with permission fields that
+// are current. It takes only a leaf lock, unless a caller holds State.Lock: that
+// caller may be changing the channel and holds the lock of its guild as well, so
+// permission checks have to wait for it either way.
+func (s *State) lookupChannelNode(channelID string) *stateNode {
+	for {
+		if n := s.chanIndex.lookup(channelID); n != nil && n.epoch == s.externalWriteEpoch.Load() {
+			return n
 		}
-		return chanEntry{ch: e.ch, gc: e.gc}, true
-	}
-	if len(cs.cells) == 0 {
-		cs.metaWriteEpoch = writeEpoch
-		cs.snap.Store(&emptyChanMap)
-		cs.mu.Unlock()
-		return chanEntry{}, false
-	}
-	if cs.metaWriteEpoch != writeEpoch {
-		for id, e := range cs.cells {
-			cs.cells[id] = makeChanEntry(e.ch, e.gc)
+		s.chanMu.Lock()
+		ch := s.channelMap[channelID]
+		n := s.indexChannelLocked(ch)
+		s.chanMu.Unlock()
+		if ch == nil || n != nil {
+			return n
 		}
-		cs.metaWriteEpoch = writeEpoch
+		s.RWMutex.RLock()
+		s.RWMutex.RUnlock() //nolint:staticcheck // empty on purpose, waits for State.Unlock
 	}
-	snap := maps.Clone(cs.cells)
-	if s.externalWriteEpoch.Load() == writeEpoch {
-		cs.snap.Store(&snap)
-		mask := uint64(1) << idx
-		if s.publishedChanStripes.Load()&mask == 0 {
-			s.publishedChanStripes.Or(mask)
-		}
-	}
-	cs.mu.Unlock()
-	e, ok := snap[channelID]
-	return e, ok
 }
 
-func (s *State) lookupChanEntry(channelID string) (chanEntry, bool) {
-	idx := stateStripeIndex(channelID)
-	cs := &s.chanStripes[idx]
-	if m := cs.snap.Load(); m != nil {
-		e, ok := (*m)[channelID]
-		return e, ok
+// indexChannelLocked builds the lookup node of ch, or returns the current one.
+// It returns nil while a caller holds State.Lock and may be changing ch.
+// Requires s.chanMu.
+func (s *State) indexChannelLocked(ch *Channel) *stateNode {
+	// State.Lock takes chanMu once after it made the epoch odd, so an even
+	// epoch stays even for as long as this reads the channel.
+	epoch := s.externalWriteEpoch.Load()
+	if ch == nil || epoch&1 != 0 {
+		return nil
 	}
-	return cs.lookupSlow(s, idx, channelID)
+	if n := s.chanIndex.lookup(ch.ID); n != nil && n.epoch == epoch {
+		return n
+	}
+	gc := s.channelOwners[ch.ID]
+	if gc == nil && ch.GuildID != "" {
+		gc, _ = s.lookupGuildLockFree(ch.GuildID)
+	}
+	n := newChannelNode(ch, gc, epoch)
+	s.chanIndex.set(n)
+	return n
 }
 
+// lookupChannel also works for a caller that holds State.Lock.
 func (s *State) lookupChannel(channelID string) (*Channel, bool) {
-	entry, ok := s.lookupChanEntry(channelID)
-	return entry.ch, ok && entry.ch != nil
+	if n := s.chanIndex.lookup(channelID); n != nil {
+		return n.ch, true
+	}
+	s.chanMu.Lock()
+	defer s.chanMu.Unlock()
+	ch := s.channelMap[channelID]
+	s.indexChannelLocked(ch)
+	return ch, ch != nil
 }
 
 func nextOwnedSliceCap(needed int) int {
@@ -1334,6 +1385,7 @@ func nextOwnedSliceCap(needed int) int {
 func newGuildCache(guild *Guild, stripe *guildStripe, slot int, trackMembers, trackPresences bool, epoch, writeEpoch uint64) *guildCache {
 	gc := &guildCache{
 		guild:           guild,
+		id:              guild.ID,
 		stripe:          stripe,
 		guildSlot:       slot,
 		slotEpoch:       writeEpoch,
