@@ -135,6 +135,15 @@ func defaultRESTRoundTripper() http.RoundTripper {
 	return restTransport
 }
 
+// usesDefaultRESTClient reports whether requests of client go out just like
+// those of every other Session from New, so no mock, proxy or other setting of
+// the caller is involved.
+func usesDefaultRESTClient(client *http.Client) bool {
+	shared := restTransportShared.Load()
+	return shared != nil && client != nil && client.Transport == http.RoundTripper(shared.pinging) &&
+		http.DefaultTransport == http.RoundTripper(shared.base) && client.CheckRedirect == nil && client.Jar == nil
+}
+
 // restClient returns the client to send a request with. A Session from New
 // holds the shared pinging transport. If http.DefaultTransport has been
 // replaced since then, for example by an HTTP mock activated after New, the

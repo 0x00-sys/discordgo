@@ -352,7 +352,7 @@ func (s *Session) open(retryCancel <-chan struct{}) error {
 		}
 		if s.gateway == "" {
 			s.Unlock()
-			gateway, err = s.Gateway(WithContext(ctx))
+			gateway, err = s.lookupGateway(ctx)
 			s.Lock()
 			if s.gatewayOpen != gatewayOpen || reconnectCanceled(reconnectCancel) {
 				if err == nil {
@@ -391,6 +391,7 @@ func (s *Session) open(retryCancel <-chan struct{}) error {
 	}
 
 	// Add the version and encoding to the URL
+	gatewayURL := gateway
 	gateway += "?v=" + APIVersion + "&encoding=json"
 
 	// Connect to the Gateway
@@ -399,7 +400,7 @@ func (s *Session) open(retryCancel <-chan struct{}) error {
 	header.Add("accept-encoding", "zlib")
 	dialer := gatewayDialer(s.Dialer)
 	s.Unlock()
-	wsConn, err := dialWebsocket(ctx, dialer, gateway, header)
+	wsConn, err := dialGateway(ctx, dialer, gateway, header)
 	s.Lock()
 	if s.gatewayOpen != gatewayOpen || reconnectCanceled(reconnectCancel) {
 		if wsConn != nil {
@@ -412,6 +413,7 @@ func (s *Session) open(retryCancel <-chan struct{}) error {
 	}
 	if err != nil {
 		s.log(LogError, "error connecting to gateway %s, %s", s.gateway, err)
+		sharedGatewayURL.drop(gatewayURL)
 		s.gateway = "" // clear cached gateway
 		return err
 	}

@@ -4,11 +4,14 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha1"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math/rand"
 	"net"
 	"net/http"
@@ -18,6 +21,7 @@ import (
 	"os/exec"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -411,5 +415,124 @@ func TestWebsocketHTTPProxyPreservesSuccessfulTunnel(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Dialers that may keep bots apart, or bring their own TLS settings, must not
+// share sessions with other bots. That includes a changed default dialer.
+func TestGatewaySharesTLSOnlyForDefaultDialing(t *testing.T) {
+	t.Parallel()
+	var dial failingDialer
+	for _, tc := range []struct {
+		name   string
+		dialer *websocket.Dialer
+		want   bool
+	}{
+		{"default", websocket.DefaultDialer, true},
+		{"timeout only", &websocket.Dialer{HandshakeTimeout: time.Second}, true},
+		{"tls config", &websocket.Dialer{TLSClientConfig: &tls.Config{}}, false},
+		{"proxy", &websocket.Dialer{Proxy: http.ProxyURL(&url.URL{})}, false},
+		{"dial", &websocket.Dialer{NetDial: func(string, string) (net.Conn, error) { return nil, nil }}, false},
+		{"dial context", &websocket.Dialer{NetDialContext: dial.DialContext}, false},
+		{"dial tls context", &websocket.Dialer{NetDialTLSContext: dial.DialContext}, false},
+	} {
+		if got := dialsLikeDefault(tc.dialer); got != tc.want {
+			t.Errorf("%s: shares = %t, want %t", tc.name, got, tc.want)
+		}
+	}
+}
+
+// A proxy function of the caller may count its calls or look at the headers.
+func TestGatewayAsksOwnProxyFunctionOnce(t *testing.T) {
+	t.Parallel()
+	var got []string
+	dialer := *websocket.DefaultDialer
+	dialer.Proxy = func(r *http.Request) (*url.URL, error) {
+		got = append(got, r.URL.Scheme+" "+r.Header.Get("X-Bot"))
+		return nil, errors.New("no proxy left")
+	}
+	if _, err := dialGateway(context.Background(), &dialer, "wss://127.0.0.1:1/", http.Header{"X-Bot": {"7"}}); err == nil || !strings.Contains(err.Error(), "no proxy left") {
+		t.Errorf("dial error = %v", err)
+	}
+	if want := []string{"https 7"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("proxy function saw %q, want %q", got, want)
+	}
+}
+
+// Direct default connections do their own TLS handshake. It has to verify the
+// server and stop when the caller gives up, like the websocket dialer's does.
+func TestDirectGatewayDialVerifiesAndCancels(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewTLSServer(http.NotFoundHandler())
+	defer server.Close()
+	server.Config.ErrorLog = log.New(io.Discard, "", 0)
+	endpoint := "wss" + strings.TrimPrefix(server.URL, "https")
+	var unknown x509.UnknownAuthorityError
+	if conn, err := dialGateway(context.Background(), &websocket.Dialer{}, endpoint, nil); err == nil {
+		_ = conn.Close()
+		t.Fatal("dial accepted an untrusted certificate")
+	} else if !errors.As(err, &unknown) && runtime.GOOS == "linux" {
+		t.Fatalf("dial error = %v, want an unknown authority", err)
+	}
+
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = silent.Close() }()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		conn, err := silent.Accept()
+		if err != nil {
+			return
+		}
+		_, _ = conn.Read(make([]byte, 1)) // The handshake has started.
+		cancel()
+		_, _ = io.Copy(io.Discard, conn)
+		_ = conn.Close()
+	}()
+	if _, err = dialGateway(ctx, &websocket.Dialer{}, "wss://"+silent.Addr().String(), nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("dial error = %v, want canceled", err)
+	}
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the canceled connection was left open")
+	}
+	if _, err = dialGateway(context.Background(), &websocket.Dialer{HandshakeTimeout: 20 * time.Millisecond}, "wss://"+silentAddr(t), nil); err == nil {
+		t.Fatal("the handshake timeout did not apply")
+	}
+}
+
+// silentAddr listens without ever answering.
+func silentAddr(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	return l.Addr().String()
+}
+
+func TestGatewayTLSConfigsAreSharedPerAddress(t *testing.T) {
+	t.Parallel()
+	var cache tlsConfigCache
+	get := func(host string) *tls.Config { return cache.get(&url.URL{Scheme: "wss", Host: host}) }
+	first, other := get("a.example"), get("a.example:444")
+	if first.ServerName != "a.example" || other.ServerName != "a.example" || first.InsecureSkipVerify {
+		t.Fatalf("server names = %q and %q", first.ServerName, other.ServerName)
+	}
+	if get("a.example") != first || other == first || other.ClientSessionCache == first.ClientSessionCache {
+		t.Fatal("an address did not get one config and session of its own")
+	}
+	for i := range 1000 {
+		get(strconv.Itoa(i))
+	}
+	if len(cache.configs) > 64 {
+		t.Fatalf("%d configs kept", len(cache.configs))
 	}
 }
