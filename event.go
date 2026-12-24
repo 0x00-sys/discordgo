@@ -185,7 +185,10 @@ func (s *Session) removeEventHandlerInstance(t string, ehi *eventHandlerInstance
 // Handles calling permanent and once handlers for an event type.
 func (s *Session) handle(t string, i interface{}) {
 	handlers, onceHandlers := s.eventHandlers(t)
+	s.callEventHandlers(handlers, onceHandlers, i)
+}
 
+func (s *Session) callEventHandlers(handlers, onceHandlers []*eventHandlerInstance, i interface{}) {
 	for _, eh := range handlers {
 		if s.SyncEvents {
 			s.callEventHandler(eh, i)

@@ -2798,17 +2798,30 @@ type Member struct {
 
 // UnmarshalJSON is a helper function to unmarshal the Member.
 func (m *Member) UnmarshalJSON(data []byte) error {
-	type member Member
-	var v struct {
-		member
-		RawUnusualDMActivityUntil json.RawMessage `json:"unusual_dm_activity_until"`
-	}
+	var v memberJSON
 	if err := json.Unmarshal(data, &v); err != nil {
 		return err
 	}
-	*m = Member(v.member)
-	m.UnusualDMActivityUntil = parseOptionalTimestamp(v.RawUnusualDMActivityUntil)
+	*m = *v.toMember()
 	return nil
+}
+
+// memberJSON decodes a Member without calling Member.UnmarshalJSON. Decoders
+// of types that hold a member use it to avoid scanning the member again.
+type memberJSON struct {
+	memberFields
+	RawUnusualDMActivityUntil json.RawMessage `json:"unusual_dm_activity_until"`
+}
+
+type memberFields Member
+
+func (v *memberJSON) toMember() *Member {
+	if v == nil {
+		return nil
+	}
+	m := (*Member)(&v.memberFields)
+	m.UnusualDMActivityUntil = parseOptionalTimestamp(v.RawUnusualDMActivityUntil)
+	return m
 }
 
 // parseOptionalTimestamp decodes an ISO8601 timestamp, returning nil when the
@@ -3620,50 +3633,41 @@ type Activity struct {
 	Buttons []string `json:"buttons,omitempty"`
 }
 
+// activityJSON decodes an Activity. Its own fields shadow those that Discord
+// sends in another form.
+type activityJSON struct {
+	activityFields
+	CreatedAt     int64        `json:"created_at"`
+	ApplicationID stringNumber `json:"application_id,omitempty"`
+	Timestamps    struct {
+		End   float64 `json:"end"`
+		Start float64 `json:"start"`
+	} `json:"timestamps"`
+}
+
+type activityFields Activity
+
+// activityJSONPool reuses the large struct every activity is decoded into. An
+// Activity never points into it, and it is cleared before it goes back.
+var activityJSONPool = sync.Pool{New: func() interface{} { return new(activityJSON) }}
+
 // UnmarshalJSON is a custom unmarshaljson to make CreatedAt a time.Time instead of an int
 func (activity *Activity) UnmarshalJSON(b []byte) error {
-	temp := struct {
-		Name              string                     `json:"name"`
-		Type              ActivityType               `json:"type"`
-		URL               string                     `json:"url,omitempty"`
-		CreatedAt         int64                      `json:"created_at"`
-		ApplicationID     stringNumber               `json:"application_id,omitempty"`
-		StatusDisplayType *ActivityStatusDisplayType `json:"status_display_type,omitempty"`
-		State             string                     `json:"state,omitempty"`
-		StateURL          string                     `json:"state_url,omitempty"`
-		Details           string                     `json:"details,omitempty"`
-		DetailsURL        string                     `json:"details_url,omitempty"`
-		Timestamps        TimeStamps                 `json:"timestamps,omitempty"`
-		Emoji             Emoji                      `json:"emoji,omitempty"`
-		Party             Party                      `json:"party,omitempty"`
-		Assets            Assets                     `json:"assets,omitempty"`
-		Secrets           Secrets                    `json:"secrets,omitempty"`
-		Instance          bool                       `json:"instance,omitempty"`
-		Flags             int                        `json:"flags,omitempty"`
-		Buttons           []string                   `json:"buttons,omitempty"`
-	}{}
-	err := Unmarshal(b, &temp)
-	if err != nil {
+	temp := activityJSONPool.Get().(*activityJSON)
+	defer func() {
+		*temp = activityJSON{}
+		activityJSONPool.Put(temp)
+	}()
+	if err := Unmarshal(b, temp); err != nil {
 		return err
 	}
-	activity.ApplicationID = string(temp.ApplicationID)
-	activity.StatusDisplayType = temp.StatusDisplayType
+	*activity = Activity(temp.activityFields)
 	activity.CreatedAt = time.Unix(0, temp.CreatedAt*1000000)
-	activity.Assets = temp.Assets
-	activity.Details = temp.Details
-	activity.DetailsURL = temp.DetailsURL
-	activity.Emoji = temp.Emoji
-	activity.Flags = temp.Flags
-	activity.Instance = temp.Instance
-	activity.Name = temp.Name
-	activity.Party = temp.Party
-	activity.Secrets = temp.Secrets
-	activity.State = temp.State
-	activity.StateURL = temp.StateURL
-	activity.Timestamps = temp.Timestamps
-	activity.Type = temp.Type
-	activity.URL = temp.URL
-	activity.Buttons = temp.Buttons
+	activity.ApplicationID = string(temp.ApplicationID)
+	activity.Timestamps = TimeStamps{
+		EndTimestamp:   int64(temp.Timestamps.End),
+		StartTimestamp: int64(temp.Timestamps.Start),
+	}
 	return nil
 }
 

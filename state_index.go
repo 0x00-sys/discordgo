@@ -1854,6 +1854,15 @@ func (gc *guildCache) ensureGuildWritableLocked(s *State) *Guild {
 	return gc.guild
 }
 
+// replacesInPlaceLocked reports whether one element of slice can be replaced
+// without publishing a new *Guild first: State owns the slice and Guilds still
+// lists this guild. The *Guild itself never changes in place, because callers
+// loop over State.Guilds without a lock.
+func (gc *guildCache) replacesInPlaceLocked(s *State, slice guildSliceBits) bool {
+	return gc.opDepth == 0 && gc.ownedSlices&slice != 0 &&
+		gc.guildSlot >= 0 && gc.guildSlot < len(s.Guilds) && s.Guilds[gc.guildSlot] == gc.guild
+}
+
 func (gc *guildCache) ensureMembersWritableLocked(s *State, minCap int) []*Member {
 	g := gc.ensureGuildWritableLocked(s)
 	if gc.ownedSlices&sliceOwnedMembers != 0 && len(gc.pendingMembers) == 0 && cap(gc.membersBacking) >= minCap {
@@ -2009,7 +2018,10 @@ func (gc *guildCache) addOrUpdateMemberLocked(s *State, member *Member) error {
 		}
 	}
 
-	members := gc.ensureMembersWritableLocked(s, len(gc.guild.Members))
+	members := gc.guild.Members
+	if len(gc.pendingMembers) > 0 || !gc.replacesInPlaceLocked(s, sliceOwnedMembers) {
+		members = gc.ensureMembersWritableLocked(s, len(gc.guild.Members))
+	}
 	slot := int(entry.slot)
 	if slot >= 0 && slot < len(members) && memberSlotMatches(members[slot], entry.member, id) {
 		members[slot] = member
@@ -2122,7 +2134,10 @@ func (gc *guildCache) addOrUpdatePresenceLocked(s *State, presence *Presence) er
 		}
 	}
 
-	presences := gc.ensurePresencesWritableLocked(s, len(gc.guild.Presences))
+	presences := gc.guild.Presences
+	if len(gc.pendingPresences) > 0 || !gc.replacesInPlaceLocked(s, sliceOwnedPresences) {
+		presences = gc.ensurePresencesWritableLocked(s, len(gc.guild.Presences))
+	}
 	slot := entry.slot
 	if slot >= 0 && slot < len(presences) && presences[slot] != nil && presences[slot].User != nil && presences[slot].User.ID == id {
 		presences[slot] = merged
@@ -2531,7 +2546,10 @@ func (gc *guildCache) replaceChannelLocked(s *State, oldChannel, newChannel *Cha
 	if i, ok := cSlots[newChannel.ID]; ok && i >= 0 && i < len(gc.guild.Channels) {
 		ch := gc.guild.Channels[i]
 		if ch == oldChannel || (ch != nil && ch.ID == newChannel.ID) {
-			channels := gc.ensureChannelsWritableLocked(s)
+			channels := gc.guild.Channels
+			if !gc.replacesInPlaceLocked(s, sliceOwnedChannels) {
+				channels = gc.ensureChannelsWritableLocked(s)
+			}
 			channels[i] = newChannel
 			return true
 		}
@@ -2543,7 +2561,10 @@ func (gc *guildCache) replaceChannelLocked(s *State, oldChannel, newChannel *Cha
 		if i, ok := tSlots[newChannel.ID]; ok && i >= 0 && i < len(gc.guild.Threads) {
 			th := gc.guild.Threads[i]
 			if th == oldChannel || (th != nil && th.ID == newChannel.ID) {
-				threads := gc.ensureThreadsWritableLocked(s)
+				threads := gc.guild.Threads
+				if !gc.replacesInPlaceLocked(s, sliceOwnedThreads) {
+					threads = gc.ensureThreadsWritableLocked(s)
+				}
 				threads[i] = newChannel
 				return true
 			}
