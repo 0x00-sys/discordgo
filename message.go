@@ -703,7 +703,7 @@ type MessageEmbed struct {
 	Flags       MessageEmbedFlags      `json:"flags,omitempty"`
 
 	// The components that make up the embed, only present on EmbedTypeComponents embeds.
-	// These are link previews built by websites and are display-only.
+	// These are link previews built by websites. Buttons and menu action items must use link styles.
 	// Filled by UnmarshalJSON below; the json tag only affects marshaling.
 	Components []MessageComponent `json:"components,omitempty"`
 }

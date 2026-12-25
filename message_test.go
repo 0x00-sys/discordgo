@@ -930,14 +930,18 @@ func TestMessageEmbedComponentsUnmarshal(t *testing.T) {
 								"type":1,
 								"components":[
 									{"type":2,"style":5,"url":"https://watchanimeattheoffice.com/store","label":"Store"},
-									{"type":2,"style":5,"url":"https://watchanimeattheoffice.com/community","label":"Community"}
+									{"type":2,"style":5,"url":"https://watchanimeattheoffice.com/community","label":"Community"},
+									{"type":25,"groups":[{"components":[
+										{"type":26,"style":3,"label":"Docs","url":"https://example.com/docs"}
+									]}]}
 								]
 							},
 							{
 								"type":9,
 								"components":[{"type":10,"content":"Who could this be?"}],
 								"accessory":{"type":11,"media":{"url":"https://watchanimeattheoffice.com/new-boss.png"},"spoiler":true}
-							}
+							},
+							{"type":24,"items":[{"label":"Details","components":[{"type":10,"content":"Coming soon"}]}]}
 						]
 					}
 				]
@@ -970,8 +974,8 @@ func TestMessageEmbedComponentsUnmarshal(t *testing.T) {
 	if container.ID != 1 || container.AccentColor == nil || *container.AccentColor != 1752220 {
 		t.Fatalf("container = %#v, want id 1 with accent color 1752220", container)
 	}
-	if len(container.Components) != 5 {
-		t.Fatalf("len(container.Components) = %d, want 5", len(container.Components))
+	if len(container.Components) != 6 {
+		t.Fatalf("len(container.Components) = %d, want 6", len(container.Components))
 	}
 
 	section, ok := container.Components[0].(*Section)
@@ -1008,12 +1012,21 @@ func TestMessageEmbedComponentsUnmarshal(t *testing.T) {
 	}
 
 	row, ok := container.Components[3].(*ActionsRow)
-	if !ok || len(row.Components) != 2 {
-		t.Fatalf("container.Components[3] = %#v, want ActionsRow with 2 buttons", container.Components[3])
+	if !ok || len(row.Components) != 3 {
+		t.Fatalf("container.Components[3] = %#v, want ActionsRow with 2 buttons and a menu", container.Components[3])
 	}
 	store, ok := row.Components[0].(*Button)
 	if !ok || store.Style != LinkButton || store.URL != "https://watchanimeattheoffice.com/store" || store.Label != "Store" {
 		t.Fatalf("row.Components[0] = %#v, want Store link Button", row.Components[0])
+	}
+
+	menu, ok := row.Components[2].(*OverflowMenu)
+	if !ok || len(menu.Groups) != 1 || len(menu.Groups[0].Components) != 1 {
+		t.Fatalf("expected an overflow menu with one link, got %#v", row.Components[2])
+	}
+	link := menu.Groups[0].Components[0]
+	if link.Style != MenuActionItemStyleLink || link.URL != "https://example.com/docs" || link.CustomID != "" {
+		t.Fatalf("unexpected menu link: %#v", link)
 	}
 
 	boss, ok := container.Components[4].(*Section)
@@ -1023,6 +1036,15 @@ func TestMessageEmbedComponentsUnmarshal(t *testing.T) {
 	thumbnail, ok := boss.Accessory.(*Thumbnail)
 	if !ok || !thumbnail.Spoiler || thumbnail.Media.URL != "https://watchanimeattheoffice.com/new-boss.png" {
 		t.Fatalf("section accessory = %#v, want spoilered Thumbnail", boss.Accessory)
+	}
+
+	details, ok := container.Components[5].(*Collapsible)
+	if !ok || len(details.Items) != 1 || len(details.Items[0].Components) != 1 {
+		t.Fatalf("expected a collapsible with one child, got %#v", container.Components[5])
+	}
+	child, ok := details.Items[0].Components[0].(*TextDisplay)
+	if !ok || child.Content != "Coming soon" {
+		t.Fatalf("unexpected collapsible child: %#v", details.Items[0].Components[0])
 	}
 
 	plain := m.Embeds[1]
