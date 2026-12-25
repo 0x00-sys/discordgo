@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/bwmarrin/discordgo"
 	"github.com/joho/godotenv"
@@ -14,8 +15,9 @@ import (
 
 var oauthConfig = oauth2.Config{
 	Endpoint: oauth2.Endpoint{
-		AuthURL:  "https://discord.com/oauth2/authorize",
-		TokenURL: "https://discord.com/api/oauth2/token",
+		AuthURL:   "https://discord.com/oauth2/authorize",
+		TokenURL:  "https://discord.com/api/oauth2/token",
+		AuthStyle: oauth2.AuthStyleInParams,
 	},
 	Scopes: []string{"identify", "role_connections.write"},
 }
@@ -27,15 +29,49 @@ var (
 	redirectURL  = flag.String("redirect", "", "OAuth2 Redirect URL")
 )
 
-func init() {
+const flowCookie = "linked_roles_oauth"
+
+func setFlowCookie(w http.ResponseWriter, value string, maxAge int) {
+	callback, err := url.Parse(oauthConfig.RedirectURL)
+	if err != nil {
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name: flowCookie, Value: value, Path: callback.Path, MaxAge: maxAge,
+		HttpOnly: true, Secure: callback.Scheme == "https", SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func startAuthorization(w http.ResponseWriter, r *http.Request) {
+	state, verifier := oauth2.GenerateVerifier(), oauth2.GenerateVerifier()
+	// This example keeps one pending authorization per browser for ten minutes.
+	setFlowCookie(w, state+"."+verifier, 600)
+	w.Header().Set("Cache-Control", "no-store")
+	authURL := oauthConfig.AuthCodeURL(state, oauth2.S256ChallengeOption(verifier))
+	http.Redirect(w, r, authURL, http.StatusFound)
+}
+
+func exchangeCode(w http.ResponseWriter, r *http.Request) (*oauth2.Token, error) {
+	cookie, err := r.Cookie(flowCookie)
+	if err != nil {
+		return nil, err
+	}
+	state, verifier, ok := strings.Cut(cookie.Value, ".")
+	q := r.URL.Query()
+	if !ok || state == "" || verifier == "" || q.Get("state") != state || q.Get("code") == "" {
+		return nil, fmt.Errorf("invalid OAuth2 callback")
+	}
+	setFlowCookie(w, "", -1)
+	return oauthConfig.Exchange(r.Context(), q.Get("code"), oauth2.VerifierOption(verifier))
+}
+
+func main() {
 	flag.Parse()
 	godotenv.Load()
 	oauthConfig.ClientID = *appID
 	oauthConfig.ClientSecret = *clientSecret
 	oauthConfig.RedirectURL, _ = url.JoinPath(*redirectURL, "/linked-roles-callback")
-}
 
-func main() {
 	s, _ := discordgo.New("Bot " + *token)
 
 	_, err := s.ApplicationRoleConnectionMetadataUpdate(*appID, []*discordgo.ApplicationRoleConnectionMetadata{
@@ -69,24 +105,11 @@ func main() {
 	}
 
 	fmt.Println("Updated application metadata")
-	http.HandleFunc("/linked-roles", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-cache")
-		// Redirect the user to Discord OAuth2 page.
-		http.Redirect(w, r, oauthConfig.AuthCodeURL("random-state"), http.StatusMovedPermanently)
-	})
+	http.HandleFunc("/linked-roles", startAuthorization)
 	http.HandleFunc("/linked-roles-callback", func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		// A safeguard against CSRF attacks.
-		// Usually tied to requesting user or random.
-		// NOTE: Hardcoded for the sake of the example.
-		if q["state"][0] != "random-state" {
-			return
-		}
-
-		// Fetch the tokens with code we've received.
-		tokens, err := oauthConfig.Exchange(r.Context(), q["code"][0])
+		tokens, err := exchangeCode(w, r)
 		if err != nil {
-			w.Write([]byte(err.Error()))
+			http.Error(w, "OAuth2 authorization failed", http.StatusBadRequest)
 			return
 		}
 
