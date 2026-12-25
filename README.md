@@ -17,10 +17,12 @@ Not affiliated with or endorsed by the original DiscordGo authors.
 ## Up to date with Discord
 
 Every Discord API change from 2026 is checked against this library. Last
-checked: **December 21, 2026**.
+checked: **December 25, 2026**.
 
 | Date | Discord change | Status |
 |---|---|---|
+| Dec 23 | [Collapsibles and overflow menus in component embeds](https://docs.discord.com/developers/change-log#collapsibles-and-overflow-menus-in-component-embeds) | ✅ `MessageEmbed.Components` decodes collapsibles and menus with link-style actions |
+| Dec 22 | [PKCE for the OAuth2 authorization code grant](https://docs.discord.com/developers/change-log#documenting-pkce-for-the-oauth2-authorization-code-grant) | ✅ The [linked roles example](examples/linked_roles/main.go) uses S256 PKCE |
 | Dec 17 | [Overflow menus, collapsibles, color pickers and thumbnail sizes](https://docs.discord.com/developers/change-log#overflow-menus-collapsibles-color-pickers-and-thumbnail-sizes) | ✅ `OverflowMenu`, `MenuActionItem`, `Collapsible`, `ColorPicker`, `Thumbnail.Size` |
 | Dec 10 | [Age-restricted labels for apps](https://docs.discord.com/developers/change-log#age-restricted-labels-for-apps) | Nothing to add. Set in the Developer Portal, no API fields |
 | Dec 4 | [AVIF image output on the CDN](https://docs.discord.com/developers/change-log#avif-image-output-on-the-cdn) | Nothing to add. URL helpers still return PNG and GIF. Swap the extension for `.avif` if you want AVIF |
