@@ -2,6 +2,7 @@ package discordgo
 
 import (
 	"errors"
+	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -1243,6 +1244,10 @@ func TestStatePermissionGenerationConsistency(t *testing.T) {
 		}()
 	}
 
+	// On a busy machine every write can finish before a reader first runs.
+	for observations.Load()+lookupErrs.Load() == 0 {
+		runtime.Gosched()
+	}
 	for i := 0; i < 300; i++ {
 		if i%2 == 0 {
 			_ = state.GuildAdd(guildB())
