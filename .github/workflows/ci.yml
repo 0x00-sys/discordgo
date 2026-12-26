@@ -10,6 +10,11 @@ on:
   push:
     branches:
       - master
+    # No job reads these.
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - mkdocs.yml
 
 # Least privilege. contents:read also covers the compare-commits API that
 # only-new-issues uses to scope lint findings to the merged diff.
@@ -28,6 +33,9 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version: '1.27.x'
+          # Compiles nothing. As the first job to finish, it would save an
+          # empty cache under the key other jobs restore.
+          cache: false
       - name: Check diff between gofmt and code
         run: diff <(gofmt -d .) <(echo -n)
 
@@ -47,7 +55,27 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go-version }}
-      - run: go test -v -race ./...
+          # Caches never update once saved, so this must differ from Lint's
+          # key: whichever finished first would leave the other without builds.
+          cache-dependency-path: '**/go.sum'
+      - name: Build tests
+        run: go test -race -c -o discordgo.test .
+      # The tests mostly wait on timers and many replace package globals, so
+      # run them in separate processes instead of in parallel within one.
+      - name: Test discordgo
+        shell: bash
+        run: |
+          run_tests() {
+            local IFS='|' out status=0
+            out=$(./discordgo.test -test.v -test.paniconexit0 -test.timeout=10m -test.run "^($*)$" 2>&1) || status=1
+            echo "$out"
+            return $status
+          }
+          export -f run_tests
+          ./discordgo.test -test.list . | grep -E '^(Test|Example|Fuzz)' |
+            xargs -P 8 -n 12 bash -c 'run_tests "$@"' _
+      - name: Test other packages
+        run: go test -v -race $(go list ./... | grep -v 'discordgo$')
 
   examples:
     # These carry their own go.mod, so ./... from the root never reaches them.
@@ -83,6 +111,7 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version: '1.27.x'
+          cache-dependency-path: '**/go.mod'
       - name: Go vet
         run: go vet ./...
 

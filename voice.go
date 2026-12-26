@@ -629,6 +629,8 @@ type voiceOP8 struct {
 	HeartbeatInterval time.Duration `json:"heartbeat_interval"`
 }
 
+var voiceJoinTimeout = 11 * time.Second
+
 // waitUntilConnected waits for the requested channel to become ready.
 // If it does not become ready, it returns an error.
 // A non-nil previousClose excludes the previous channel's transport.
@@ -647,7 +649,7 @@ func (v *VoiceConnection) waitUntilConnected(channelID string, previousClose <-c
 	disconnectCancel := v.disconnectCancel
 	v.Unlock()
 
-	deadline := time.NewTimer(11 * time.Second)
+	deadline := time.NewTimer(voiceJoinTimeout)
 	defer deadline.Stop()
 	// Readiness can also be reached without publishing Ready, for example
 	// when the channel changes on a transport that is already ready, so

@@ -1178,11 +1178,10 @@ func TestUDPOpenSendsSelectedEncryptionMode(t *testing.T) {
 	}
 	defer wsConn.Close()
 
-	closeChan := make(chan struct{})
 	udpAddr := udpServer.LocalAddr().(*net.UDPAddr)
 	vc := &VoiceConnection{
 		LogLevel:       -1,
-		close:          closeChan,
+		close:          make(chan struct{}),
 		endpoint:       "voice.example.com",
 		wsConn:         wsConn,
 		encryptionMode: voiceModeXChaCha20Poly1305RTPSize,
@@ -1192,14 +1191,8 @@ func TestUDPOpenSendsSelectedEncryptionMode(t *testing.T) {
 			SSRC: 1,
 		},
 	}
-	defer func() {
-		close(closeChan)
-		vc.Lock()
-		if vc.udpConn != nil {
-			_ = vc.udpConn.Close()
-		}
-		vc.Unlock()
-	}()
+	// Close clears vc.close, so a late keepalive cannot close it again.
+	defer vc.Close()
 
 	if err = vc.udpOpen(vc.wsConn, vc.close); err != nil {
 		t.Fatalf("udpOpen() error = %v", err)
@@ -3793,7 +3786,17 @@ func (p *voiceJoinChangeCleanupPool) Put(interface{}) {
 	}
 }
 
+// shortenVoiceJoinTimeout keeps tests that wait for a join to time out fast. It
+// stays above the one second readiness poll, so the poll still runs first.
+func shortenVoiceJoinTimeout(t *testing.T) {
+	t.Helper()
+	oldTimeout := voiceJoinTimeout
+	voiceJoinTimeout = 2 * time.Second
+	t.Cleanup(func() { voiceJoinTimeout = oldTimeout })
+}
+
 func TestVoiceJoinTimeoutPreservesChannelChangeDuringWrite(t *testing.T) {
+	shortenVoiceJoinTimeout(t)
 	peerReady := make(chan *websocket.Conn, 1)
 	serverDone := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -3930,6 +3933,7 @@ func TestVoiceJoinTimeoutPreservesChannelChangeDuringWrite(t *testing.T) {
 }
 
 func TestVoiceJoinDoesNotSucceedForNewerChannel(t *testing.T) {
+	shortenVoiceJoinTimeout(t)
 	for _, tc := range []struct {
 		name          string
 		channelID     string
@@ -4043,6 +4047,7 @@ func TestVoiceJoinDoesNotSucceedForNewerChannel(t *testing.T) {
 }
 
 func TestVoiceJoinDoesNotReuseOtherChannelReadiness(t *testing.T) {
+	shortenVoiceJoinTimeout(t)
 	for _, tc := range []struct {
 		name        string
 		channelID   string
@@ -4126,6 +4131,7 @@ func TestVoiceJoinTimeoutPreservesChannelChange(t *testing.T) {
 
 func testVoiceJoinTimeoutPreservesNewerRequest(t *testing.T, changeChannel bool) {
 	t.Helper()
+	shortenVoiceJoinTimeout(t)
 	gateway, peer := newGatewayTestConnection(t)
 	replacement, _ := newGatewayTestConnection(t)
 	session, err := New("Bot test")
@@ -4632,6 +4638,7 @@ func BenchmarkVoiceEventRedaction(b *testing.B) {
 }
 
 func TestVoiceJoinPreservesPendingReadiness(t *testing.T) {
+	shortenVoiceJoinTimeout(t)
 	for _, changeChannel := range []bool{false, true} {
 		name := "join"
 		if changeChannel {
@@ -4719,6 +4726,7 @@ func TestVoiceJoinPreservesPendingReadiness(t *testing.T) {
 }
 
 func TestVoiceQueuedRetryPreservesNewerJoin(t *testing.T) {
+	shortenVoiceJoinTimeout(t)
 	gateway, peer := newGatewayTestConnection(t)
 	failedConn, _ := newGatewayTestConnection(t)
 	replacement, _ := newGatewayTestConnection(t)
@@ -5098,6 +5106,7 @@ func TestVoiceReconnectFailureResetsCurrentJoin(t *testing.T) {
 
 func testVoiceReconnectResetOwnership(t *testing.T, newerJoin bool) {
 	t.Helper()
+	shortenVoiceJoinTimeout(t)
 	gateway, peer := newGatewayTestConnection(t)
 	replacement, _ := newGatewayTestConnection(t)
 	session, err := New("Bot test")

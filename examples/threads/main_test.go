@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	"github.com/bwmarrin/discordgo"
 )
@@ -16,6 +17,10 @@ type roundTripperFunc func(*http.Request) (*http.Response, error)
 func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestConcurrentThreadMessages(t *testing.T) {
+	synctest.Test(t, testConcurrentThreadMessages)
+}
+
+func testConcurrentThreadMessages(t *testing.T) {
 	s, err := discordgo.New("Bot test")
 	if err != nil {
 		t.Fatal(err)
