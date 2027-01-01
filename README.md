@@ -16,8 +16,8 @@ Not affiliated with or endorsed by the original DiscordGo authors.
 
 ## Up to date with Discord
 
-Every Discord API change from 2026 is checked against this library. Last
-checked: **December 29, 2026**.
+Every Discord API change since January 2026 is checked against this library. Last
+checked: **January 1, 2027**.
 
 | Date | Discord change | Status |
 |---|---|---|
