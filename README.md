@@ -1,3 +1,7 @@
+## From the maintainer
+
+Looking for a Discord ticket system? Check out [TicketCord](https://ticketcord.com/?utm_source=github&utm_medium=readme&utm_campaign=discordgo). It opens private tickets from a panel or DM, and Atlas AI can answer from your docs on Pro and Enterprise.
+
 <p align="center">
   <img src="docs/img/banner.png" width="100%" alt="DiscordGo, maintained fork: Keep your bots online. A Discord window shows the bot replying to a status command with the fork status: DAVE voice encryption supported, Discord API v10, 450 merged pull requests, drop-in replacement for bwmarrin/discordgo.">
 </p>
